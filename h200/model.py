@@ -1,0 +1,133 @@
+"""Torch/Hopper runner for the model dimensions and projection roles of the source runs."""
+import math
+from contextlib import nullcontext
+from dataclasses import dataclass
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
+
+
+BASELINES = {"quartet_ii", "tetrajet_v2", "awr", "sar_awr"}
+REPORT_ABLATIONS = {f"sar_qii_{stage}_{family}" for stage in ("2d", "row16", "wscale", "joint")
+                    for family in ("corrected", "full")}
+RECIPES = sorted(BASELINES | REPORT_ABLATIONS | {"bf16", "nvfp4", "sar", "strong_no_residual", "shared_residual", "dense_residual"})
+
+@dataclass(frozen=True)
+class ModelConfig:
+    layers: int
+    width: int
+    ff: int
+    heads: int
+    context: int
+    vocab: int
+    gpt2: bool
+    std: float
+    dropout: float
+
+CONFIGS = {
+    "smoke": ModelConfig(2, 128, 256, 4, 128, 512, False, .01, 0.),
+    "345m": ModelConfig(24, 1024, 4096, 16, 1024, 50304, True, .02, .1),
+    "1p24b": ModelConfig(22, 2048, 5504, 16, 2048, 32000, False, .02, 0.),
+    "7b": ModelConfig(32, 4096, 11008, 32, 2048, 32000, False, .01, 0.),
+}
+
+class Projection(nn.Module):
+    def __init__(self, inputs, outputs, bias, recipe, role):
+        super().__init__()
+        self.recipe, self.role = recipe, role
+        if recipe in BASELINES:
+            from .recipes.baselines import make_linear
+            self.impl = make_linear(inputs, outputs, bias, recipe, role)
+        else:
+            self.impl = nn.Linear(inputs, outputs, bias=bias)
+
+    def forward(self, x):
+        if not self.training or self.recipe == "bf16":
+            return F.linear(x, self.impl.weight, self.impl.bias)
+        if self.recipe in BASELINES:
+            return self.impl(x)
+        from .recipes.core import linear
+        return linear(x, self.impl.weight, self.impl.bias, self.recipe, self.role)
+
+class Block(nn.Module):
+    def __init__(self, cfg, recipe):
+        super().__init__()
+        self.cfg = cfg
+        norm = nn.LayerNorm if cfg.gpt2 else nn.RMSNorm
+        self.input_norm = norm(cfg.width, eps=1e-5)
+        self.post_attention_norm = norm(cfg.width, eps=1e-5)
+        self.qkv = Projection(cfg.width, cfg.width * 3, cfg.gpt2, recipe, "qkv")
+        self.proj = Projection(cfg.width, cfg.width, cfg.gpt2, recipe, "proj")
+        self.fc1 = Projection(cfg.width, cfg.ff if cfg.gpt2 else cfg.ff * 2, cfg.gpt2, recipe, "fc1")
+        self.fc2 = Projection(cfg.ff, cfg.width, cfg.gpt2, recipe, "fc2")
+        self.dropout = nn.Dropout(cfg.dropout)
+
+    def forward(self, x, rotary):
+        b, t, w = x.shape
+        d = w // self.cfg.heads
+        # Megatron stores Q, K, V consecutively within each attention head.
+        q, k, v = self.qkv(self.input_norm(x)).reshape(b, t, self.cfg.heads, 3, d).unbind(3)
+        if rotary is not None:
+            cos, sin = rotary
+            def rotate(y):
+                lo, hi = y.chunk(2, dim=-1)
+                return y * cos + torch.cat((-hi, lo), -1) * sin
+            q, k = rotate(q), rotate(k)
+        attn = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
+                                               dropout_p=self.cfg.dropout if self.training else 0., is_causal=True)
+        x = x + self.dropout(self.proj(attn.transpose(1, 2).reshape(b, t, w)))
+        mid = self.fc1(self.post_attention_norm(x))
+        if self.cfg.gpt2:
+            mid = F.gelu(mid, approximate="tanh")
+        else:
+            gate, value = mid.chunk(2, dim=-1)
+            mid = F.silu(gate) * value
+        return x + self.dropout(self.fc2(mid))
+
+class LanguageModel(nn.Module):
+    def __init__(self, cfg, recipe, recompute=True):
+        super().__init__()
+        self.cfg, self.recompute, self.recipe = cfg, recompute, recipe
+        self.embedding = nn.Embedding(cfg.vocab, cfg.width)
+        self.position = nn.Embedding(cfg.context, cfg.width) if cfg.gpt2 else None
+        self.drop = nn.Dropout(cfg.dropout)
+        self.blocks = nn.ModuleList(Block(cfg, recipe) for _ in range(cfg.layers))
+        self.norm = (nn.LayerNorm if cfg.gpt2 else nn.RMSNorm)(cfg.width, eps=1e-5)
+        self.head = nn.Linear(cfg.width, cfg.vocab, bias=False)
+        if cfg.gpt2:
+            self.head.weight = self.embedding.weight
+        generator = torch.Generator(device=self.embedding.weight.device).manual_seed(torch.initial_seed())
+        with torch.no_grad():
+            for label, p in self.named_parameters():
+                if p.ndim == 2:
+                    std = cfg.std / math.sqrt(2 * cfg.layers) if label.endswith(("proj.impl.weight", "fc2.impl.weight")) else cfg.std
+                    p.normal_(0, std, generator=generator)
+                elif label.endswith("bias"):
+                    p.zero_()
+
+    def forward(self, ids):
+        x = self.embedding(ids).to(torch.bfloat16)
+        t = x.shape[1]
+        idx = torch.arange(t, device=x.device)
+        rotary = None
+        if self.position is not None:
+            x = x + self.position(idx).to(x.dtype)
+        else:
+            dim = self.cfg.width // self.cfg.heads
+            angles = torch.outer(idx.float(), 10000.0 ** (-torch.arange(0, dim, 2, device=x.device).float() / dim))
+            angles = torch.cat([angles, angles], dim=-1)[:, None, :]
+            rotary = (angles.cos().to(x.dtype), angles.sin().to(x.dtype))
+        x = self.drop(x)
+        for block in self.blocks:
+            if self.recompute and self.training:
+                if self.recipe in BASELINES:
+                    from .recipes.baselines import baseline_recompute
+                    x = checkpoint(block, x, rotary, use_reentrant=False,
+                                   context_fn=lambda: (nullcontext(), baseline_recompute()))
+                else:
+                    x = checkpoint(block, x, rotary, use_reentrant=False)
+            else:
+                x = block(x, rotary)
+        return self.head(self.norm(x))

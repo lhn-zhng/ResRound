@@ -1,0 +1,77 @@
+[
+  {
+    "source": "pair_from_zero_20261125/pair_offset_wide.py",
+    "sha256": "cb9fddf6792fd10e355ff7e1a79f105d5b3a935b47d6467a2c0ffc49ea4d54a3",
+    "snapshot": "native_reference/pair_offset_wide.py"
+  },
+  {
+    "source": "pair_from_zero_20261125/pair_offset.py",
+    "sha256": "57d8abedcb360f67f0f237ac30b3056e42d0965a6351830f1b26485b8818e185",
+    "snapshot": "native_reference/pair_offset.py"
+  },
+  {
+    "source": "pair_from_zero_20261125/backward_residual.py",
+    "sha256": "8c7d201032d405fff84700169f7d2a3553165315184df4ca6a77d291ec5e59a5",
+    "snapshot": "native_reference/pair_backward.py"
+  },
+  {
+    "source": "no_residual_from_zero_20261126/backward_residual.py",
+    "sha256": "e232875c5ea31b5ef78cad8c4bde6faa067ce98802c685cbece8811778545512",
+    "snapshot": "native_reference/no_residual_backward.py"
+  },
+  {
+    "source": "sar_qii_no_backward_correction_20261119/long/joint_fit.py",
+    "sha256": "806a5f3ebe1a313021ceb425af0e7c62691c50d494cb6fa89995a735eeb17496",
+    "snapshot": "native_reference/joint_fit.py"
+  },
+  {
+    "source": "sar_qii_no_backward_correction_20261119/long/optimized_ops.py",
+    "sha256": "71b7b298a459a58c004e282b44c0d9c446ae200af66df4fd6d83027620768136",
+    "snapshot": "native_reference/optimized_ops.py"
+  },
+  {
+    "source": "pair_from_zero_20261125/run.py",
+    "sha256": "cc622a9e443d1f334dea3346c681fdd8667a6dd9eeb7e91a4b0017bc9f8460ec"
+  },
+  {
+    "source": "no_residual_from_zero_20261126/run.py",
+    "sha256": "47951fd489ce385d91f7ad92aa1e197c4c4d09745c03ee9a36c1511793b0feda"
+  },
+  {
+    "source": "pair_from_zero_20261125/command_0.json",
+    "sha256": "7529b77f83651f8de2b572b23d86cdaa4e47ecc0d9330d9226d7943537eb101a"
+  },
+  {
+    "source": "full7b_tp2_20261126/pair.command.json",
+    "sha256": "ed944caca4ba4f2a49c29ad354fca8b22c938b6cbff6649acfdb529627416fe2"
+  },
+  {
+    "source": "aaai27_rebuttal_7b_20261026/protocol.json",
+    "sha256": "c9cac1c0ef6bafc31170d314d6bbcc543b486bc6d2c2b9e8993071b2fa7a0c64"
+  },
+  {
+    "source": "qii_grad_clean_sar10000_20261108/qii_ops.py",
+    "sha256": "0dc206f7550270045ac09c8cec4dc07f872113717bbeeb0194c07c8a71ada184"
+  },
+  {
+    "source": "qii_grad_clean_sar10000_20261108/sar_backward.py",
+    "sha256": "2952f05257bf0d0d67d53287dda435de0db09d80579b69f91a037926ac9a376d"
+  },
+  {
+    "source": "qii_grad_clean_sar10000_20261108/quartet_backward.py",
+    "sha256": "2269bf9c24712ebc09a639ed8850282a88c9526f211d07902813a845ce9a41fe"
+  },
+  {
+    "source": "sar_qii_direct_dgrad_20261117/dgrad.py",
+    "sha256": "6919fea7f32300dfb11c2769509c58a141a7e1d983a3454cf10e3767567b4598"
+  },
+  {
+    "source": "aaai27_rebuttal_345m_20261024/source/pretrain_gpt.py",
+    "sha256": "0ba7a6e296029209c883a849993fd407daf092c75ef7037747112433e16ac754"
+  },
+  {
+    "source": "aaai27_rebuttal_direct_comparison_20261029/mechanisms.py",
+    "sha256": "f43c450b898cf009ee02b2569a2d57802f4acd6f4eaa73be4c1f98c8aad2c5e4",
+    "adapted": "diagnostics/mechanisms.py"
+  }
+]

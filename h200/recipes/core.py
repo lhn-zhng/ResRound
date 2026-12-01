@@ -1,0 +1,381 @@
+"""Hopper reference for the NVFP4 training runs. GEMMs use decoded BF16 operands.
+
+FP4 codes are signed magnitude indices in [-7, 7]; scale is the E4M3 block
+value times the tensor-global FP32 scale. TE stochastic rounding uses the
+per-rank PyTorch RNG; the MS-EDEN path uses the source run's private counter.
+
+The MS-EDEN and swizzle/Philox behavior follows Quartet-II, copyright 2026
+IST Austria (Erik Schultheis), Apache-2.0. This module is a PyTorch numerical
+port; see QUARTET-LICENSE.txt and tests/fixtures/README.md for attribution.
+"""
+from dataclasses import dataclass
+from functools import lru_cache
+from statistics import NormalDist
+import math
+import hashlib
+import os
+
+import torch
+from torch.nn import functional as F
+
+
+@lru_cache(maxsize=32)
+def _levels(device):
+    return torch.tensor((0, .5, 1, 1.5, 2, 3, 4, 6), device=device)
+
+
+def _decode(c):
+    return _levels(c.device)[c.abs().long()] * c.sign()
+
+
+def _codes(v, stochastic=False):
+    """E2M1 round-to-nearest-even, or probability-proportional stochastic rounding."""
+    a = v.abs().contiguous()
+    levels = _levels(v.device)
+    if stochastic:
+        hi = torch.searchsorted(levels, a).clamp_(1, 7)
+        lo = hi - 1
+        prob = (a - levels[lo]) / (levels[hi] - levels[lo])
+        idx = lo + (torch.rand_like(a) < prob)
+    else:
+        # Ties at .25, 1.25, 2.5, 5 go down; the alternating ties go up.
+        idx = ((a > .25).to(torch.int8) + (a >= .75) + (a > 1.25)
+               + (a >= 1.75) + (a > 2.5) + (a >= 3.5) + (a > 5.))
+    return torch.where(v < 0, -idx, idx).to(torch.int8)
+
+
+def _fp8(v):
+    return v.clamp(0, 448).to(torch.float8_e4m3fn)
+
+
+@dataclass
+class Quantized:
+    value: torch.Tensor
+    codes: torch.Tensor
+    scale: torch.Tensor          # [rows, ceil(cols / 16), 1] in decoded units
+    global_scale: torch.Tensor
+
+
+def quantize(x, *, tile=1, radius=0, protect_zero=False, global_scale=None,
+             stochastic=False, four_six=False, amax=None):
+    """Row-16 (or weight tile 16x16) NVFP4 with optional scale search."""
+    if x.ndim != 2 or tile not in (1, 16) or (radius and tile != 1):
+        raise ValueError("Expected a matrix with 1x16 or 16x16 scale blocks")
+    rows, cols = x.shape
+    if amax is not None and global_scale is not None:
+        raise ValueError("Supply amax for a slice of a parent tensor or an inherited tail scale, not both")
+    inherited = global_scale is not None
+    if global_scale is None:
+        divisor = 6 * (256 if four_six else 448)
+        amax = x.abs().amax().float() if amax is None else amax.float()
+        # Use a correctly rounded FP32 divide also on CUDA, where division by a
+        # Python scalar can lower to multiplication by a rounded reciprocal.
+        global_scale = (amax.double() / divisor).float()
+    # A zero global scale is meaningful. Only guard division by zero.
+    safe_global = global_scale.clamp_min(1e-35)
+    # Triton constant-folds /2688 in the fitter to a multiply; the baseline
+    # producer forms the true divide. One ULP matters at E2M1 midpoints.
+    refit_global = amax * (1./2688.) if radius and amax is not None else global_scale
+    width = math.ceil(cols / 16) * 16
+    data = torch.empty_like(x, dtype=torch.bfloat16)
+    code_store = torch.empty_like(x, dtype=torch.int8)
+    scale_store = x.new_empty((rows, width // 16, 1), dtype=torch.float32)
+    # Bound FP32 search temporaries for 7B projections. Keep one candidate live.
+    step = max(16, (2**20 // width // 16) * 16)
+    for start in range(0, rows, step):
+        block = x[start:start + step]
+        n = block.shape[0]
+        raw = F.pad(block, (0, width-cols, 0, (-n) % tile)).float()
+        group = raw.reshape(-1, width // 16, 16)
+        peak = group.abs().amax(-1, keepdim=True)
+        if tile == 16:
+            peak = peak.reshape(-1, 16, width // 16, 1).amax(1, keepdim=True).expand(-1, 16, -1, -1).reshape_as(peak)
+        base_fp8 = _fp8(peak / (6 * safe_global))
+        scale = base_fp8.float() * global_scale
+        if inherited:
+            code = _codes(group / scale.clamp_min(1e-35), stochastic)
+        else:
+            code = _codes(group * scale.clamp_min(1e-35).reciprocal(), stochastic)
+        if radius or four_six:
+            target = torch.where(code != 0, group, 0.) if protect_zero else group
+            best = (_decode(code) * scale - target).square().sum(-1, keepdim=True)
+            offsets = (0,) if four_six else range(-radius, radius+1)
+            for offset in offsets:
+                if four_six:
+                    alt = _fp8(peak / (4 * safe_global))
+                elif offset != 0:
+                    alt = (base_fp8.view(torch.uint8).to(torch.int16) + offset).clamp_(1, 126).to(torch.uint8).view(torch.float8_e4m3fn)
+                else:
+                    continue
+                candidate_scale = alt.float() * global_scale
+                candidate = _codes(target * (alt.float()*refit_global).clamp_min(1e-35).reciprocal())
+                err = (_decode(candidate) * candidate_scale - target).square().sum(-1, keepdim=True)
+                win = err < best
+                code = torch.where(win, candidate, code)
+                scale = torch.where(win, candidate_scale, scale)
+                best = torch.minimum(best, err)
+        dest = slice(start, start+n)
+        data[dest] = (_decode(code) * scale).reshape(-1, width)[:n, :cols]
+        code_store[dest] = code.reshape(-1, width)[:n, :cols]
+        scale_store[dest] = scale[:n]
+    return Quantized(data, code_store, scale_store, global_scale)
+
+
+def split_sar(x, rho=.003):
+    flat = x.float()
+    if rho == 0:
+        return x, torch.zeros_like(x)
+    std, mean = torch.std_mean(flat, unbiased=False)
+    mask = ((flat-mean).abs() >= std * NormalDist().inv_cdf(1-rho/2)) & (std > 0)
+    return torch.where(mask, 0., x), torch.where(mask, x, 0.)
+
+
+def shared_weights(w, primary):
+    """Joint adjacent-code search, followed by inherited-scale FP4 coding of 2b."""
+    rows, cols = w.shape
+    if cols % 32:
+        raise ValueError("Shared residual requires a contraction width divisible by 32")
+    main = torch.empty_like(w, dtype=torch.bfloat16)
+    offsets = torch.empty((rows, cols//2), device=w.device, dtype=torch.bfloat16)
+    step = max(1, 2**19 // cols)
+    # The wide kernel recomputes the global factor as a multiply by the
+    # rounded reciprocal when fitting pairs and packing their half-width tail.
+    wide_global = w.abs().amax().float() * (1. / 2688.)
+    for start in range(0, rows, step):
+        s = slice(start, start + step)
+        micro = _fp8(primary.scale[s] / primary.global_scale.clamp_min(1e-35))
+        scale = (micro.float() * wide_global).expand(-1, -1, 8)
+        left, right = w[s].float().reshape(-1, cols//16, 8, 2).unbind(-1)
+        lcode, rcode = primary.codes[s].reshape(-1, cols//16, 8, 2).unbind(-1)
+        # The native kernel fuses subtraction with its product. addcmul can
+        # lower to two roundings on CUDA. FP64 exactly represents the product
+        # of an E2M1 code and an FP32 scale; cast once after subtraction.
+        l64,r64,scale64 = left.double(),right.double(),scale.double()
+        best = torch.full_like(left, torch.inf)
+        chosen_l, chosen_r, chosen_b = left, right, left
+        for dl in (0,-1,1):
+            left_level = _decode((lcode+dl).clamp(-7,7))
+            ql = left_level * scale
+            el = (l64-left_level.double()*scale64).float()
+            for dr in (0,-1,1):
+                right_level = _decode((rcode+dr).clamp(-7,7))
+                qr = right_level * scale
+                er = (r64-right_level.double()*scale64).float()
+                b = .5*(el+er)
+                cost = .25*(el-er).square() + .025*b.square()
+                win = cost < best
+                chosen_l = torch.where(win, ql, chosen_l)
+                chosen_r = torch.where(win, qr, chosen_r)
+                chosen_b = torch.where(win, b, chosen_b)
+                best = torch.minimum(best, cost)
+        main[s] = torch.stack((chosen_l, chosen_r), -1).reshape(-1, cols)
+        offsets[s] = chosen_b.reshape(-1, cols//2)
+    correction = quantize(offsets*2, global_scale=wide_global).value
+    effective = (main.float().unflatten(-1, (-1, 2)) + .5 * correction.float().unsqueeze(-1)).flatten(-2).bfloat16()
+    return main, correction, effective
+
+
+@lru_cache(maxsize=32)
+def _hadamard(size, device):
+    h = torch.ones((1,1), dtype=torch.float32, device=device)
+    while h.size(0) < size:
+        positive = torch.cat((h, h), dim=-1)
+        negative = torch.cat((h, -h), dim=-1)
+        h = torch.cat((positive, negative), 0)
+    if size == 128:
+        # RHT128's packed fragment permutation, as in quartet2.rht.swizzle_hadamard.
+        order = [base + 4*tile + j for base in (0,64) for tile in range(4)
+                 for j in (0,1,2,3,16,17,18,19,32,33,34,35,48,49,50,51)]
+        h = h[order]
+    return (h/math.sqrt(size)).bfloat16()
+
+
+def _rotate(x, signs):
+    size = signs.numel()
+    padded = F.pad(x, (0, (-x.shape[-1]) % size))
+    h = _hadamard(size, x.device)
+    # The native RHT kernel keeps FP32 products before EDEN quantization.
+    # BF16-rounded Hadamard entries and BF16 inputs are exactly representable.
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        signed = (padded.reshape(-1,size) * signs.to(torch.bfloat16)).bfloat16()
+        if x.is_cuda:
+            return torch.mm(signed, h.T.contiguous(), out_dtype=torch.float32).reshape_as(padded)
+        return (signed.float() @ h.T.float()).reshape_as(padded)
+
+
+def _key(*parts):
+    data = "/".join(map(str, parts)).encode()
+    return int.from_bytes(hashlib.blake2b(data, digest_size=8).digest(),"little") & ((1<<63)-1)
+
+
+def _philox4(seed, x, y):
+    mask = 0xffffffff
+    r0,l0,r1,l1 = x,y,0,0
+    k0,k1 = seed & mask, (seed >> 32) & mask
+    for _ in range(10):
+        a = r0*0xd2511f53
+        b = r1*0xcd9e8d57
+        r0,l0,r1,l1 = (b>>32)^l0^k0, b&mask, (a>>32)^l1^k1, a&mask
+        k0 = (k0+0x9e3779b9)&mask
+        k1 = (k1+0xbb67ae85)&mask
+    return r0,l0,r1,l1
+
+
+def _scale_thresholds(seed, groups, device):
+    # Each CUDA CTA handles 64 rows, 64 scales. All lanes at the same
+    # threadIdx.x have the same counter, split its low/high words at row 32.
+    rows = [[], []]
+    for g in range(0, groups, 8):
+        for s in (seed,seed+1):
+            words = _philox4(s,(g//8)%8,g//64)
+            rows[0].extend((v & 0xffff) << 4 for v in words)
+            rows[1].extend((v >> 16) << 4 for v in words)
+    return torch.tensor(rows, dtype=torch.int32,device=device)[:, :groups]
+
+
+def _eden(x, seed):
+    """Native group's preliminary FP32 scale (4 mantissa bits, RTZ) and MS-EDEN."""
+    rows,width = x.shape
+    codes = torch.empty_like(x,dtype=torch.int8)
+    scales = torch.empty((rows,width//16,1),device=x.device,dtype=torch.float32)
+    step = max(1,2**20//width)
+    for start in range(0,rows,step):
+        block = slice(start,start+step)
+        group = x[block].reshape(-1,width//16,16)
+        initial = group.abs().amax(-1,keepdim=True)*(((17./16)*.93)/6.)
+        base = (initial.view(torch.int32) & ~((1<<19)-1)).view(torch.float32)
+        norm = group/base.clamp_min(1e-35)
+        c = _codes(norm)
+        dot = (norm*_decode(c)).sum(-1,keepdim=True)
+        correction = torch.where(dot==0,1.,norm.square().sum(-1,keepdim=True)/dot.clamp_min(1e-35))
+        scales[block] = (base*correction).bfloat16()
+        codes[block] = c.reshape(-1,width)
+
+    tensor_scale = scales.amax()/256
+    noise = _scale_thresholds(seed,width//16,x.device)
+    rowsel = (torch.arange(rows,device=x.device)//32%2)
+    out = torch.empty_like(x,dtype=torch.bfloat16)
+    for start in range(0,rows,step):
+        block = slice(start,start+step)
+        target = scales[block]/tensor_scale.clamp_min(1e-35)
+        bits = target.view(torch.int32)
+        mantissa_mask = (1<<20)-1
+        round_up = (bits&mantissa_mask) > noise[rowsel[block]].unsqueeze(-1)
+        stochastic = torch.where(round_up,bits|mantissa_mask,bits&~mantissa_mask).view(torch.float32)
+        micro = _fp8(torch.where((target>=.015625)&(target<=448),stochastic,target))
+        coded = codes[block].reshape(-1,width//16,16)
+        out[block] = (_decode(coded)*(micro.float()*tensor_scale)).reshape(-1,width)
+    return out
+
+
+def _qii_product(a,b,signs,seeda,seedb):
+    ar = _eden(_rotate(a,signs),seeda)
+    br = _eden(_rotate(b,signs),seedb)
+    return ar @ br.T
+
+
+_rounding_counter = 0
+
+
+def set_rounding_counter(completed_projection_backwards):
+    """Restore source-style private RNG position when resuming a training run."""
+    global _rounding_counter
+    _rounding_counter = int(completed_projection_backwards)
+
+
+def _next_quartet_seed():
+    global _rounding_counter
+    _rounding_counter += 1
+    return _key(42,10000,int(os.environ.get('RANK',0)),_rounding_counter)
+
+
+def te_backward(g, x, w):
+    """TE default: two-dimensional weights, rowwise SR dY, RHT16 on wgrad."""
+    g = g.reshape(-1, g.shape[-1]).bfloat16()
+    x = x.reshape(-1, x.shape[-1]).bfloat16()
+    w = w.bfloat16()
+    dx = quantize(g, stochastic=True).value @ quantize(w.T, tile=16).value.T
+    signs = torch.tensor([1,1,1,-1,1,-1,-1,-1,-1,-1,-1,1,-1,1,-1,-1], device=x.device)
+    gt = quantize(_rotate(g.T, signs).bfloat16(), stochastic=True).value
+    xt = quantize(_rotate(x.T, signs).bfloat16()).value
+    return dx, gt @ xt.T
+
+
+# (weight tile height, number of neighboring weight scales, activation scales)
+# The source's early continuation uses mask-corrected gradients; the later
+# throughput sweep uses full raw X for wgrad without mask corrections.
+_ABLATION = {
+    f"sar_qii_{stage}_{backward}": (tile, wr, xr)
+    for stage, tile, wr, xr in (
+        ("2d", 16, 0, 0), ("row16", 1, 0, 0),
+        ("wscale", 1, 3, 0), ("joint", 1, 3, 1),
+    )
+    for backward in ("corrected", "full")
+}
+
+
+class _Linear(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, weight, recipe):
+        xf = x.reshape(-1, x.shape[-1]).bfloat16()
+        w = weight.bfloat16()
+        sar = recipe in _ABLATION or recipe in ('sar','strong_no_residual','shared_residual','dense_residual')
+        strong = recipe in _ABLATION or recipe in ('strong_no_residual','shared_residual','dense_residual')
+        quartet = recipe == 'quartet_ii'
+        dense, protected = split_sar(xf) if sar else (xf,None)
+        tile, wr, xr = _ABLATION.get(recipe, (1 if strong or quartet else 16,
+                                               3 if strong else 0, 1 if strong else 0))
+        qx = quantize(dense, radius=xr, protect_zero=bool(xr))
+        qw = quantize(w, tile=tile, radius=wr)
+        effective = qw.value
+        if recipe == 'shared_residual':
+            main, tail, effective = shared_weights(w, qw)
+            pair_mean = (.5*(qx.value[:,::2].float()+qx.value[:,1::2].float()))
+            xtail = quantize(pair_mean, global_scale=qx.global_scale).value
+            # A single widened GEMM avoids rounding each partial dot to BF16.
+            y = torch.cat((qx.value,xtail),1) @ torch.cat((main,tail),1).T
+        elif recipe == 'dense_residual':
+            tail = quantize((w.float()-qw.value.float()).bfloat16()).value
+            effective = (qw.value.float()+tail.float()).bfloat16()
+            y = torch.addmm(qx.value @ qw.value.T, qx.value, tail.T)
+        else:
+            y = qx.value @ qw.value.T
+        if protected is not None:
+            y = torch.addmm(y, protected, w.T)
+        # Strong recipes use original full X for dW; standalone Quartet requantizes Xq.
+        if recipe.endswith('_corrected'):
+            ctx.save_for_backward(qx.value, effective, protected, w)
+        else:
+            ctx.save_for_backward(qx.value if quartet else xf, effective if strong or quartet else w)
+        ctx.recipe = recipe
+        ctx.input_shape = x.shape
+        ctx.input_dtype = x.dtype
+        ctx.weight_dtype = weight.dtype
+        return y.reshape(*x.shape[:-1], w.shape[0])
+
+    @staticmethod
+    def backward(ctx, grad):
+        x,w,*aux = ctx.saved_tensors
+        g = grad.reshape(-1,grad.shape[-1]).bfloat16()
+        if ctx.recipe in ('nvfp4','sar'):
+            dx,dw = te_backward(g,x,w)
+        else:
+            seed = _next_quartet_seed()
+            rng = torch.Generator(device='cpu').manual_seed(seed)
+            signs = (torch.randint(0,2,(128,),generator=rng)*2-1).to(x.device)
+            dx = _qii_product(g,w.T,signs,_key(seed,'g'),_key(seed,'w'))
+            dw = _qii_product(g.T,x.T,signs,_key(seed,'gt'),_key(seed,'xt'))
+            if aux:
+                protected, master = aux
+                dx = torch.where(protected != 0, g @ master, dx)
+                dw = torch.addmm(dw, g.T, protected)
+        return dx.reshape(ctx.input_shape).to(ctx.input_dtype),dw.to(ctx.weight_dtype),None
+
+
+def linear(x, weight, bias, recipe, role):
+    if recipe == 'bf16':
+        return F.linear(x.bfloat16(),weight.bfloat16(),None if bias is None else bias.bfloat16())
+    if recipe not in _ABLATION and recipe not in ('nvfp4','sar','quartet_ii','strong_no_residual','shared_residual','dense_residual'):
+        raise ValueError(f"Unsupported H200 projection recipe {recipe!r}")
+    out = _Linear.apply(x,weight,recipe)
+    return out if bias is None else out+bias.to(out.dtype)
