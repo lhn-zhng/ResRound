@@ -84,8 +84,14 @@ class _ProjectionOutput:
         self.value = None
 
 
-def capture_checkpoint_output(output):
-    slot = _capture_output.get()
+def captures_checkpoint_output(role):
+    slots = _capture_output.get()
+    return slots is not None and role in slots
+
+
+def capture_checkpoint_output(role, output):
+    slots = _capture_output.get()
+    slot = slots.get(role) if slots is not None else None
     if slot is not None and slot.value is None:
         size = output.numel() * output.element_size()
         if output.is_contiguous() and size <= slot.budget.remaining:
@@ -93,8 +99,9 @@ def capture_checkpoint_output(output):
             slot.budget.remaining -= size
 
 
-def take_checkpoint_output():
-    slot = _replay_output.get()
+def take_checkpoint_output(role):
+    slots = _replay_output.get()
+    slot = slots.get(role) if slots is not None else None
     if slot is not None:
         output = slot.value
         slot.value = None
@@ -102,15 +109,15 @@ def take_checkpoint_output():
     return None
 
 
-def checkpoint_context(recompute_context, *, omit_terminal_output=False, output_budget=None):
+def checkpoint_context(recompute_context, *, omit_terminal_output=False, output_budgets=None):
     cache = _active.get()
-    if cache is None and not omit_terminal_output and output_budget is None:
+    if cache is None and not omit_terminal_output and not output_budgets:
         return nullcontext(), recompute_context()
-    slot = _ProjectionOutput(output_budget) if output_budget is not None else None
+    slots = {role: _ProjectionOutput(budget) for role, budget in output_budgets.items()} if output_budgets else None
 
     @contextmanager
     def capture():
-        token = _capture_output.set(slot)
+        token = _capture_output.set(slots)
         try:
             yield
         finally:
@@ -119,7 +126,7 @@ def checkpoint_context(recompute_context, *, omit_terminal_output=False, output_
     @contextmanager
     def replay():
         token = _terminal_replay.set(omit_terminal_output)
-        output_token = _replay_output.set(slot)
+        output_token = _replay_output.set(slots)
         try:
             with _activate(cache), recompute_context():
                 yield
@@ -127,4 +134,4 @@ def checkpoint_context(recompute_context, *, omit_terminal_output=False, output_
             _replay_output.reset(output_token)
             _terminal_replay.reset(token)
 
-    return capture() if slot is not None else nullcontext(), replay()
+    return capture() if slots is not None else nullcontext(), replay()

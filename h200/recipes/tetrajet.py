@@ -266,12 +266,12 @@ class TetraLinear(nn.Linear):
         low, high = self.channel_indices()
         dtype = torch.bfloat16 if torch.is_autocast_enabled(x.device.type) else x.dtype
         layout = (self.channel_order, self.channel_order._version, self._ranking_phase, self.high_count)
-        replayed = take_checkpoint_output() if self.role == "fc1" else None
+        replayed = take_checkpoint_output(self.role) if self.role in ("fc1", "qkv") else None
         out = _TetraFunction.apply(x.to(dtype), self.weight,
                                    self.bias.to(dtype) if self.bias is not None else None, low, high, layout,
                                    self.role == "fc2" and replays_terminal_projection(), replayed)
-        if self.role == "fc1" and replayed is None:
-            capture_checkpoint_output(out)
+        if self.role in ("fc1", "qkv") and replayed is None:
+            capture_checkpoint_output(self.role, out)
         return out
 
     @torch.no_grad()

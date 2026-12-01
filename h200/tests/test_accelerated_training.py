@@ -13,13 +13,14 @@ from h200.train import token_loss
 @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 9,
                      "requires a Hopper or newer CUDA GPU")
 class AcceleratedTrainingTests(unittest.TestCase):
-    def _trajectory(self, mode, recipe, cache_mib=0, replay_output_cache_mib=0):
+    def _trajectory(self, mode, recipe, cache_mib=0, replay_output_cache_mib=0, replay_qkv_cache_mib=0):
         cfg = CONFIGS["smoke"]
         with patch.dict(os.environ, H200_ACCEL=mode):
             torch.manual_seed(1234)
             set_rounding_counter(0)
             with torch.device("cuda"):
-                net = LanguageModel(cfg, recipe, recompute=True, replay_output_cache_mib=replay_output_cache_mib)
+                net = LanguageModel(cfg, recipe, recompute=True, replay_output_cache_mib=replay_output_cache_mib,
+                                        replay_qkv_cache_mib=replay_qkv_cache_mib)
                 tokens = torch.randint(cfg.vocab, (1, cfg.context + 1))
             optimizer = torch.optim.AdamW(net.parameters(), foreach=False)
             losses = []
@@ -71,14 +72,15 @@ class AcceleratedTrainingTests(unittest.TestCase):
         finally:
             set_rounding_counter(0)
 
-    def test_fc1_output_replay(self):
+    def test_projection_output_replay(self):
         try:
-            recipes = ("shared_residual", "nvfp4", "quartet_ii", "tetrajet_v2",
+            recipes = ("bf16", "shared_residual", "nvfp4", "quartet_ii", "tetrajet_v2",
                        "sar_qii_joint_corrected")
             for recipe in recipes:
                 with self.subTest(recipe=recipe):
                     expected = self._trajectory("1", recipe, cache_mib=1)
-                    cached = self._trajectory("1", recipe, cache_mib=1, replay_output_cache_mib=1)
+                    cached = self._trajectory("1", recipe, cache_mib=1, replay_output_cache_mib=1,
+                                              replay_qkv_cache_mib=1)
                     for a, b in zip(expected[:3], cached[:3], strict=True):
                         torch.testing.assert_close(a, b, rtol=0, atol=0)
                     for name, tensor in expected[3].items():

@@ -40,6 +40,8 @@ def arguments():
                    help="per-GPU cap for reusing deterministic projection weights within one training step")
     p.add_argument("--replay-output-cache-mib", type=int, default=0,
                    help="per-rank budget for retaining FC1 outputs instead of replaying projection GEMMs")
+    p.add_argument("--replay-qkv-cache-mib", type=int, default=0,
+                   help="per-rank budget for retaining QKV outputs during attention replay")
     p.add_argument("--seed", type=int)
     p.add_argument("--resume", action="store_true", help="resume most recent completed checkpoint")
     p.add_argument("--init-hf", type=Path, help="local Llama-2 7B HF weights, for continued pretraining")
@@ -166,8 +168,8 @@ def save(root, net, optimizer, rank, world, device, step, signature):
 
 def run():
     args = arguments()
-    if args.replay_output_cache_mib < 0:
-        raise ValueError("--replay-output-cache-mib must be nonnegative")
+    if min(args.replay_output_cache_mib, args.replay_qkv_cache_mib) < 0:
+        raise ValueError("Checkpoint output cache budgets must be nonnegative")
     if args.weight_cache_mib < 0:
         raise ValueError("--weight-cache-mib must be nonnegative")
     if args.deterministic:
@@ -247,7 +249,8 @@ def run():
         net = LanguageModel(cfg, args.recipe, not args.no_recompute,
                             recompute_layers=args.recompute_layers,
                             recompute_attention_layers=args.recompute_attention_layers,
-                            replay_output_cache_mib=args.replay_output_cache_mib)
+                            replay_output_cache_mib=args.replay_output_cache_mib,
+                            replay_qkv_cache_mib=args.replay_qkv_cache_mib)
     if args.init_hf and not args.resume:
         if args.model != "7b":
             raise ValueError("--init-hf is for the matching Llama-2 7B architecture")
@@ -298,6 +301,7 @@ def run():
     record(dict(event="start", backend="bf16_matmul_qdq", quantization_kernels=kernel_mode,
                 rank_count=world, device=str(device), weight_cache_mib=args.weight_cache_mib,
                 replay_output_cache_mib=args.replay_output_cache_mib,
+                replay_qkv_cache_mib=args.replay_qkv_cache_mib,
                 torch=str(torch.__version__), parameters=sum(p.numel() for p in net.parameters()),
                 start=start, **signature))
     if start >= end:

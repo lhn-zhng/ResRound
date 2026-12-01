@@ -541,8 +541,8 @@ def linear(x, weight, bias, recipe, role):
     if recipe not in _ABLATION and recipe not in ('nvfp4','sar','quartet_ii','strong_no_residual','shared_residual','dense_residual'):
         raise ValueError(f"Unsupported H200 projection recipe {recipe!r}")
     from .weight_cache import capture_checkpoint_output, replays_terminal_projection, take_checkpoint_output
-    replayed = take_checkpoint_output() if role == "fc1" else None
+    replayed = take_checkpoint_output(role) if role in ("fc1", "qkv") else None
     out = _Linear.apply(x, weight, recipe, role == "fc2" and replays_terminal_projection(), replayed)
-    if role == "fc1" and replayed is None:
-        capture_checkpoint_output(out)
+    if role in ("fc1", "qkv") and replayed is None:
+        capture_checkpoint_output(role, out)
     return out if bias is None else out+bias.to(out.dtype)
