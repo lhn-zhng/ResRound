@@ -23,7 +23,10 @@ def main():
                         help="use a seeded frozen channel order to time the post-calibration mixed path")
     parser.add_argument("--weight-cache-mib", type=int, default=0)
     parser.add_argument("--recompute-attention-layers", type=int)
+    parser.add_argument("--replay-output-cache-mib", type=int, default=0)
     args = parser.parse_args()
+    if args.replay_output_cache_mib < 0:
+        parser.error("replay-output-cache-mib must be nonnegative")
     if args.weight_cache_mib < 0:
         parser.error("weight-cache-mib must be nonnegative")
     if min(args.micro_batch, args.repeats, args.accumulation) < 1:
@@ -35,7 +38,8 @@ def main():
     config = CONFIGS[args.model]
     with torch.device("cuda"):
         model = LanguageModel(config, args.recipe, recompute_layers=args.recompute_layers,
-                              recompute_attention_layers=args.recompute_attention_layers)
+                              recompute_attention_layers=args.recompute_attention_layers,
+                              replay_output_cache_mib=args.replay_output_cache_mib)
         if args.tetra_phase == "mixed":
             from ..recipes.tetrajet import TetraLinear
             for layer in model.modules():
@@ -75,6 +79,7 @@ def main():
                           micro_batch=args.micro_batch, sequence_length=config.context,
                           accumulation=args.accumulation, recompute_layers=model.recompute_layers,
                           weight_cache_mib=args.weight_cache_mib,
+                          replay_output_cache_mib=args.replay_output_cache_mib,
                           recompute_attention_layers=model.recompute_attention_layers,
                           tetra_phase=args.tetra_phase if args.recipe == "tetrajet_v2" else None,
                           warmup_s=warmup, samples_s=times, median_s=statistics.median(times),

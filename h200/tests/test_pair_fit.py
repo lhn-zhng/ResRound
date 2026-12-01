@@ -29,6 +29,12 @@ class PairFitTests(unittest.TestCase):
                 for source in inputs:
                     ref = shared_weights(weights, source)
                     fast = fit_pairs(weights, source)
+                    metadata = quantize(weights, radius=3, decode=False)
+                    self.assertIsNone(metadata.value)
+                    self.assertTrue(torch.equal(metadata.codes, primary.codes))
+                    self.assertTrue(torch.equal(metadata.scale, primary.scale))
+                    effective = fit_pairs(weights, source, effective_only=True)
+                    self.assertTrue(torch.equal(effective.view(torch.int16), fast[2].view(torch.int16)))
                     for expected, actual in zip(ref, fast):
                         self.assertTrue(torch.equal(actual.view(torch.int16), expected.contiguous().view(torch.int16)),
                                         (weights.shape, (actual != expected).sum().item()))

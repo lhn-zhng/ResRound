@@ -51,7 +51,7 @@ def _fp8(v):
 
 @dataclass
 class Quantized:
-    value: torch.Tensor
+    value: torch.Tensor | None
     codes: torch.Tensor | None
     scale: torch.Tensor | None          # [rows, ceil(cols / 16), 1] in decoded units
     global_scale: torch.Tensor
@@ -68,11 +68,13 @@ def _absolute_max(x):
 
 
 def quantize(x, *, tile=1, radius=0, protect_zero=False, global_scale=None,
-             stochastic=False, four_six=False, amax=None, metadata=True):
+             stochastic=False, four_six=False, amax=None, metadata=True, decode=True):
     """Row-16 (or weight tile 16x16) NVFP4 with optional scale search."""
     if x.ndim != 2 or tile not in (1, 16) or (radius and tile != 1):
         raise ValueError("Expected a matrix with 1x16 or 16x16 scale blocks")
     rows, cols = x.shape
+    if not decode and not metadata:
+        raise ValueError("Quantization must return decoded values or metadata")
     if amax is not None and global_scale is not None:
         raise ValueError("Supply amax for a slice of a parent tensor or an inherited tail scale, not both")
     inherited = global_scale is not None
@@ -99,11 +101,11 @@ def quantize(x, *, tile=1, radius=0, protect_zero=False, global_scale=None,
             and enabled(x)):
         from .cuda_quantize import quantize_blocks
         value, codes, scales = quantize_blocks(
-            x, global_scale, refit_global, tile, radius, protect_zero, inherited, four_six, stochastic, metadata)
+            x, global_scale, refit_global, tile, radius, protect_zero, inherited, four_six, stochastic, metadata, decode)
         return Quantized(value, codes, scales, global_scale)
     safe_global = global_scale.clamp_min(1e-35)
     width = math.ceil(cols / 16) * 16
-    data = torch.empty_like(x, dtype=torch.bfloat16)
+    data = torch.empty_like(x, dtype=torch.bfloat16) if decode else None
     code_store = torch.empty_like(x, dtype=torch.int8) if metadata else None
     scale_store = x.new_empty((rows, width // 16, 1), dtype=torch.float32) if metadata else None
     # Bound FP32 search temporaries for 7B projections. Keep one candidate live.
@@ -141,7 +143,8 @@ def quantize(x, *, tile=1, radius=0, protect_zero=False, global_scale=None,
                 scale = torch.where(win, candidate_scale, scale)
                 best = torch.minimum(best, err)
         dest = slice(start, start+n)
-        data[dest] = (_decode(code) * scale).reshape(-1, width)[:n, :cols]
+        if decode:
+            data[dest] = (_decode(code) * scale).reshape(-1, width)[:n, :cols]
         if metadata:
             code_store[dest] = code.reshape(-1, width)[:n, :cols]
             scale_store[dest] = scale[:n]
@@ -415,7 +418,7 @@ _ABLATION = {
 }
 
 
-def _projection_weights(weight, recipe, tile, radius, use_packed, needs_master):
+def _projection_weights(weight, recipe, tile, radius, use_packed, needs_master, replay_only):
     from .weight_cache import active_weight_cache
     cache = active_weight_cache()
     if cache is not None:
@@ -425,12 +428,15 @@ def _projection_weights(weight, recipe, tile, radius, use_packed, needs_master):
     master = weight.bfloat16()
     shared = recipe == "shared_residual"
     peak = _absolute_max(master) if shared else None
-    quantized = quantize(master, tile=tile, radius=radius, amax=peak, metadata=shared)
+    quantized = quantize(master, tile=tile, radius=radius, amax=peak, metadata=shared, decode=not shared)
     projection, tail, effective = quantized.value, None, None
     if shared:
         if use_packed:
             from .pair_fit import fit_pairs
-            projection, effective = fit_pairs(master, quantized, packed=True, peak=peak)
+            if replay_only:
+                effective = fit_pairs(master, quantized, peak=peak, effective_only=True)
+            else:
+                projection, effective = fit_pairs(master, quantized, packed=True, peak=peak)
         else:
             main, tail, effective = shared_weights(master, quantized)
             projection, tail = torch.cat((main, tail), 1), None
@@ -445,14 +451,15 @@ def _projection_weights(weight, recipe, tile, radius, use_packed, needs_master):
         if cache.fits(weight, weight.numel() * bytes_per_element):
             weight_t = quantize(master.T, tile=16, metadata=False).value
     result = projection, tail, effective, master if needs_master else None, weight_t
-    if cache is not None:
+    if cache is not None and not replay_only:
         cache.put(weight, recipe, result)
     return result
 
 
 class _Linear(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, recipe, omit_output):
+    def forward(ctx, x, weight, recipe, terminal_replay, replayed_output):
+        omit_output = terminal_replay or replayed_output is not None
         xf = x.reshape(-1, x.shape[-1]).bfloat16()
         shape = (*x.shape[:-1], weight.size(0))
         sar = recipe in _ABLATION or recipe in ('sar','strong_no_residual','shared_residual','dense_residual')
@@ -467,7 +474,7 @@ class _Linear(torch.autograd.Function):
         if omit_output and te:
             ctx.save_for_backward(xf, weight)
             ctx.weight_t = None
-            return xf.new_zeros(()).expand(shape)
+            return xf.new_zeros(()).expand(shape) if terminal_replay else replayed_output
 
         tile, wr, xr = _ABLATION.get(recipe, (1 if strong or quartet else 16,
                                                3 if strong else 0, 1 if strong else 0))
@@ -475,7 +482,7 @@ class _Linear(torch.autograd.Function):
         from .acceleration import enabled
         pack = shared and xf.size(1) % 32 == 0 and enabled(weight)
         projection, tail, effective, master, weight_t = _projection_weights(
-            weight, recipe, tile, wr, pack, needs_master=sar)
+            weight, recipe, tile, wr, pack, needs_master=sar, replay_only=omit_output)
         if not omit_output or quartet or corrected:
             dense, protected = split_sar(xf) if sar else (xf, None)
             qx = quantize(dense, radius=xr, protect_zero=bool(xr), metadata=False)
@@ -489,7 +496,7 @@ class _Linear(torch.autograd.Function):
         else:
             ctx.save_for_backward(qx.value if quartet else xf, rounded)
         if omit_output:
-            return xf.new_zeros(()).expand(shape)
+            return xf.new_zeros(()).expand(shape) if terminal_replay else replayed_output
 
         inputs = qx.value
         if shared:
@@ -525,7 +532,7 @@ class _Linear(torch.autograd.Function):
                 protected, master = aux
                 dx = torch.where(protected != 0, g @ master, dx)
                 dw = torch.addmm(dw, g.T, protected)
-        return dx.reshape(ctx.input_shape).to(ctx.input_dtype), dw.to(ctx.weight_dtype), None, None
+        return dx.reshape(ctx.input_shape).to(ctx.input_dtype), dw.to(ctx.weight_dtype), None, None, None
 
 
 def linear(x, weight, bias, recipe, role):
@@ -533,6 +540,9 @@ def linear(x, weight, bias, recipe, role):
         return F.linear(x.bfloat16(),weight.bfloat16(),None if bias is None else bias.bfloat16())
     if recipe not in _ABLATION and recipe not in ('nvfp4','sar','quartet_ii','strong_no_residual','shared_residual','dense_residual'):
         raise ValueError(f"Unsupported H200 projection recipe {recipe!r}")
-    from .weight_cache import replays_terminal_projection
-    out = _Linear.apply(x, weight, recipe, role == "fc2" and replays_terminal_projection())
+    from .weight_cache import capture_checkpoint_output, replays_terminal_projection, take_checkpoint_output
+    replayed = take_checkpoint_output() if role == "fc1" else None
+    out = _Linear.apply(x, weight, recipe, role == "fc2" and replays_terminal_projection(), replayed)
+    if role == "fc1" and replayed is None:
+        capture_checkpoint_output(out)
     return out if bias is None else out+bias.to(out.dtype)

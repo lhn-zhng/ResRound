@@ -9,7 +9,7 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
-from .recipes.weight_cache import checkpoint_context
+from .recipes.weight_cache import ProjectionReplayBudget, checkpoint_context
 
 
 BASELINES = {"quartet_ii", "tetrajet_v2", "awr", "sar_awr"}
@@ -96,7 +96,7 @@ class Block(nn.Module):
 
 class LanguageModel(nn.Module):
     def __init__(self, cfg, recipe, recompute=True, *, recompute_layers=None,
-                 recompute_attention_layers=None):
+                 recompute_attention_layers=None, replay_output_cache_mib=0):
         super().__init__()
         if recompute_layers is not None and (not recompute or not 0 <= recompute_layers <= cfg.layers):
             raise ValueError(f"recompute_layers must be between 0 and {cfg.layers} with recompute enabled")
@@ -106,6 +106,9 @@ class LanguageModel(nn.Module):
                                            else recompute_attention_layers)
         if not 0 <= self.recompute_attention_layers <= self.recompute_layers:
             raise ValueError("recompute_attention_layers must be between 0 and recompute_layers")
+        if replay_output_cache_mib < 0:
+            raise ValueError("replay_output_cache_mib must be nonnegative")
+        self.replay_output_cache_mib = replay_output_cache_mib
         self.embedding = nn.Embedding(cfg.vocab, cfg.width)
         self.position = nn.Embedding(cfg.context, cfg.width) if cfg.gpt2 else None
         self.drop = nn.Dropout(cfg.dropout)
@@ -145,14 +148,24 @@ class LanguageModel(nn.Module):
         # consumer that saves a tensor for backward.
         replay_context = partial(checkpoint_context, recompute_context,
                                  omit_terminal_output=self.cfg.dropout == 0 and x.is_cuda)
+        cached_context, cache_from = replay_context, self.recompute_layers
+        if self.replay_output_cache_mib and self.training and x.is_cuda and self.recipe != "bf16":
+            output_budget = ProjectionReplayBudget(self.replay_output_cache_mib)
+            fc1_width = self.cfg.ff if self.cfg.gpt2 else 2 * self.cfg.ff
+            fc1_bytes = 2 * x.shape[0] * x.shape[1] * fc1_width
+            # The last checkpointed blocks replay first, so they can release
+            # their retained outputs before earlier blocks run backward.
+            cache_from = max(0, self.recompute_layers - output_budget.remaining // max(1, fc1_bytes))
+            cached_context = partial(replay_context, output_budget=output_budget)
         for index, block in enumerate(self.blocks):
+            context = cached_context if index >= cache_from else replay_context
             if not self.training or index >= self.recompute_layers:
                 x = block(x, rotary)
             elif index < self.recompute_attention_layers:
                 x = checkpoint(block, x, rotary, use_reentrant=False,
-                               context_fn=replay_context)
+                               context_fn=context)
             else:
                 x = block.attention(x, rotary)
                 x = checkpoint(block.mlp, x, use_reentrant=False,
-                               context_fn=replay_context)
+                               context_fn=context)
         return self.head(self.norm(x))

@@ -1,9 +1,11 @@
-"""Optional per-step reuse of deterministic projection operands."""
+"""Checkpoint replay and bounded retention of projection tensors."""
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 
 _active = ContextVar("projection_weight_cache", default=None)
 _terminal_replay = ContextVar("terminal_projection_replay", default=False)
+_capture_output = ContextVar("capture_projection_output", default=None)
+_replay_output = ContextVar("replay_projection_output", default=None)
 
 
 class WeightCache:
@@ -71,18 +73,58 @@ def replays_terminal_projection():
     return _terminal_replay.get()
 
 
-def checkpoint_context(recompute_context, *, omit_terminal_output=False):
+class ProjectionReplayBudget:
+    def __init__(self, max_mib):
+        self.remaining = max_mib * 2**20
+
+
+class _ProjectionOutput:
+    def __init__(self, budget):
+        self.budget = budget
+        self.value = None
+
+
+def capture_checkpoint_output(output):
+    slot = _capture_output.get()
+    if slot is not None and slot.value is None:
+        size = output.numel() * output.element_size()
+        if output.is_contiguous() and size <= slot.budget.remaining:
+            slot.value = output.detach()
+            slot.budget.remaining -= size
+
+
+def take_checkpoint_output():
+    slot = _replay_output.get()
+    if slot is not None:
+        output = slot.value
+        slot.value = None
+        return output
+    return None
+
+
+def checkpoint_context(recompute_context, *, omit_terminal_output=False, output_budget=None):
     cache = _active.get()
-    if cache is None and not omit_terminal_output:
+    if cache is None and not omit_terminal_output and output_budget is None:
         return nullcontext(), recompute_context()
+    slot = _ProjectionOutput(output_budget) if output_budget is not None else None
+
+    @contextmanager
+    def capture():
+        token = _capture_output.set(slot)
+        try:
+            yield
+        finally:
+            _capture_output.reset(token)
 
     @contextmanager
     def replay():
         token = _terminal_replay.set(omit_terminal_output)
+        output_token = _replay_output.set(slot)
         try:
             with _activate(cache), recompute_context():
                 yield
         finally:
+            _replay_output.reset(output_token)
             _terminal_replay.reset(token)
 
-    return nullcontext(), replay()
+    return capture() if slot is not None else nullcontext(), replay()

@@ -29,7 +29,7 @@ def _quantize_blocks(
     XS0: tl.constexpr, XS1: tl.constexpr, VS0: tl.constexpr, VS1: tl.constexpr,
     TILE: tl.constexpr, RADIUS: tl.constexpr, PROTECT_ZERO: tl.constexpr,
     INHERITED: tl.constexpr, FOUR_SIX: tl.constexpr, STOCHASTIC: tl.constexpr, GROUPS: tl.constexpr,
-    METADATA: tl.constexpr,
+    METADATA: tl.constexpr, DECODE: tl.constexpr,
 ):
     # Each row gets a scale per 16 adjacent channels. Tile-16 weights reuse the
     # maximum over 16 adjacent rows as well. Padded lanes contribute zeros.
@@ -96,9 +96,11 @@ def _quantize_blocks(
                 best = tl.minimum(best, loss, propagate_nan=tl.PropagateNan.ALL)
 
     signed = tl.where(x < 0., -code, code)
-    value = tl.where(signed < 0, -_level(code), _level(code)) * scale[:, :, None]
     out = row[:, None, None].to(tl.int64) * VS0 + col[None, :, :].to(tl.int64) * VS1
-    tl.store(VALUE + out, value, mask=valid)
+    if DECODE:
+        level = _level(code)
+        value = tl.where(signed < 0, -level, level) * scale[:, :, None]
+        tl.store(VALUE + out, value, mask=valid)
     if METADATA:
         tl.store(CODE + out, signed, mask=valid)
         scales_per_row = tl.cdiv(COLS, 16)
@@ -106,13 +108,14 @@ def _quantize_blocks(
                  mask=(row[:, None] < ROWS) & (group[None, :] < scales_per_row))
 
 
-def quantize_blocks(x, global_scale, refit, tile, radius, protect_zero, inherited, four_six, stochastic, metadata=True):
+def quantize_blocks(x, global_scale, refit, tile, radius, protect_zero, inherited, four_six, stochastic, metadata=True, decode=True):
     rows, cols = x.shape
-    values = torch.empty_like(x, dtype=torch.bfloat16)
+    values = torch.empty_like(x, dtype=torch.bfloat16) if decode else None
     codes = torch.empty_like(x, dtype=torch.int8) if metadata else None
     nscales = triton.cdiv(cols, 16)
     scales = torch.empty((rows, nscales, 1), device=x.device, dtype=torch.float32) if metadata else None
     groups = 32 if tile == 1 else 8
+    layout = values if decode else codes
     padded_cols = nscales * 16
     # The reference draws uniform FP32 noise in contiguous padded chunks.
     # Keep its launch boundaries (and hence Philox offsets) so checkpoint
@@ -135,9 +138,10 @@ def quantize_blocks(x, global_scale, refit, tile, radius, protect_zero, inherite
                     torch.rand(rand.shape, out=rand)
             grid = (triton.cdiv(cols, 16 * groups) * triton.cdiv(n, tile),)
             _quantize_blocks[grid](
-                x[start:end], global_scale, refit, values[start:end], codes[start:end] if metadata else x,
-                scales[start:end] if metadata else x, noise, n, cols, *x.stride(), *values.stride(),
-                tile, radius, protect_zero, inherited, four_six, stochastic, groups, metadata,
+                x[start:end], global_scale, refit, values[start:end] if decode else x,
+                codes[start:end] if metadata else x,
+                scales[start:end] if metadata else x, noise, n, cols, *x.stride(), *layout.stride(),
+                tile, radius, protect_zero, inherited, four_six, stochastic, groups, metadata, decode,
                 enable_fp_fusion=False,
             )
     return values, codes, scales

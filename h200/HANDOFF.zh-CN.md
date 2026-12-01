@@ -106,6 +106,19 @@ for mib in 0 4096 16384; do
 done
 ```
 
+### 用显存换 FC1 重算时间
+
+`--replay-output-cache-mib` 控制每卡当前微批可保留的 FC1 输出，默认 0。保留从最后一个参与重算的块开始，反向时依次释放。7B、微批 16、序列长 2048 时，每层 FC1 输出约 1.34 GiB，24 GiB 的预算可保留 17 层。这个预算按输出大小计算，整步峰值还包含参数、AdamW、梯度及其他激活。普通 BF16 配方使用原生线性层。
+
+```bash
+for mib in 0 8192 16384 24576; do
+  H200_ACCEL=1 "$PYTHON" -m h200.diagnostics.time_microbatch \
+    --model 7b --recipe shared_residual --micro-batch 16 --replay-output-cache-mib "$mib"
+done
+```
+
+现场先固定微批和重算层数，再改变缓存预算。用训练入口复核峰值，覆盖至少三次优化器更新和一次验证。24 GiB 档通过现场验证后，可试 `44032`（43 GiB），在全层重算和上述微批下能保留全部 32 层 FC1 输出。上述缓存与 `--weight-cache-mib` 是独立预算，同时打开会叠加显存占用。保留的是同一次前向已计算的 BF16 张量，可用 `--deterministic` 对照 loss 和梯度。
+
 ## 4. 配方和正式对比
 
 | 标识 | 用途 |
