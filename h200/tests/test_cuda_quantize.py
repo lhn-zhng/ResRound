@@ -39,7 +39,7 @@ class CudaQuantizeTests(unittest.TestCase):
 
     def test_stochastic_rounding_preserves_rng_across_chunks(self):
         torch.manual_seed(110)
-        for x in (torch.randn(513, 4096, device="cuda", dtype=torch.bfloat16),
+        for x in (torch.randn(2057, 4096, device="cuda", dtype=torch.bfloat16),
                   torch.randn(1024, 257, device="cuda", dtype=torch.bfloat16).T):
             self.compare(x, stochastic=True)
 

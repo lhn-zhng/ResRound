@@ -17,6 +17,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 from .model import CONFIGS, RECIPES, LanguageModel
 from .stream import Windows
+from .recipes.weight_cache import weight_cache
 
 def arguments():
     p = argparse.ArgumentParser(description=__doc__)
@@ -31,10 +32,12 @@ def arguments():
     p.add_argument("--stop-after", type=int, help="checkpoint at this step without changing the LR schedule")
     p.add_argument("--micro-batch", type=int, default=1)
     p.add_argument("--global-batch", type=int)
-    p.add_argument("--grad-sync", choices=["ddp", "inplace"], default="ddp",
-                   help="inplace averages gradients after accumulation without DDP buckets")
+    p.add_argument("--grad-sync", choices=["ddp", "inplace", "overlap"], default="ddp",
+                   help="inplace reduces after accumulation; overlap reduces during the final backward")
     p.add_argument("--deterministic", action="store_true",
                    help="use deterministic PyTorch algorithms for paired numerical checks")
+    p.add_argument("--weight-cache-mib", type=int, default=0,
+                   help="per-GPU cap for reusing deterministic projection weights within one training step")
     p.add_argument("--seed", type=int)
     p.add_argument("--resume", action="store_true", help="resume most recent completed checkpoint")
     p.add_argument("--init-hf", type=Path, help="local Llama-2 7B HF weights, for continued pretraining")
@@ -76,6 +79,50 @@ def average_gradients_inplace(model, world):
         dist.all_reduce(p.grad)
 
 
+class OverlapGradients:
+    """Reduce completed gradients during the last backward, in a fixed rank order."""
+
+    def __init__(self, model, world):
+        self.world = world
+        self.params = list(reversed([p for p in model.parameters() if p.requires_grad]))
+        self.active = False
+        self.ready = {}
+        self.works = []
+        self.next_index = 0
+        for p in self.params:
+            p.register_post_accumulate_grad_hook(self._grad_ready)
+
+    @torch.no_grad()
+    def _grad_ready(self, param):
+        if not self.active:
+            return
+        self.ready[param] = torch.cuda.current_stream(param.device) if param.is_cuda else None
+        # Branches in backward may finish in different orders on different
+        # ranks. Do not submit a collective until its fixed slot is ready.
+        while self.next_index < len(self.params) and self.params[self.next_index] in self.ready:
+            p = self.params[self.next_index]
+            stream = self.ready.pop(p)
+            with torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext():
+                p.grad.div_(self.world)
+                self.works.append(dist.all_reduce(p.grad, async_op=True))
+            self.next_index += 1
+
+    @contextlib.contextmanager
+    def final_microbatch(self):
+        self.active = True
+        try:
+            yield
+            if self.next_index != len(self.params):
+                raise RuntimeError("overlap requires all trainable parameters in the final backward")
+            for work in self.works:
+                work.wait()
+        finally:
+            self.active = False
+            self.ready.clear()
+            self.works.clear()
+            self.next_index = 0
+
+
 def fingerprint(directory):
     if directory is None:
         return "synthetic-v1"
@@ -115,6 +162,8 @@ def save(root, net, optimizer, rank, world, device, step, signature):
 
 def run():
     args = arguments()
+    if args.weight_cache_mib < 0:
+        raise ValueError("--weight-cache-mib must be nonnegative")
     if args.deterministic:
         os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
         torch.use_deterministic_algorithms(True)
@@ -200,6 +249,7 @@ def run():
     use_ddp = world > 1 and args.grad_sync == "ddp"
     if world > 1 and not use_ddp:
         broadcast_model(net)
+    overlap = OverlapGradients(net, world) if world > 1 and args.grad_sync == "overlap" else None
     wrapped = DDP(net, device_ids=[local] if device.type == "cuda" else None,
                   gradient_as_bucket_view=True, broadcast_buffers=False) if use_ddp else net
     groups = [{"params": [p for p in net.parameters() if p.ndim > 1], "weight_decay": .1},
@@ -229,7 +279,7 @@ def run():
     kernel_mode = "bf16" if args.recipe == "bf16" else (
         "fused_available" if enabled(net.embedding.weight) else "torch_reference")
     record(dict(event="start", backend="bf16_matmul_qdq", quantization_kernels=kernel_mode,
-                rank_count=world, device=str(device),
+                rank_count=world, device=str(device), weight_cache_mib=args.weight_cache_mib,
                 torch=str(torch.__version__), parameters=sum(p.numel() for p in net.parameters()),
                 start=start, **signature))
     if start >= end:
@@ -244,16 +294,23 @@ def run():
             group["lr"] = lr
         optimizer.zero_grad(set_to_none=True)
         loss_sum = torch.zeros((), device=device)
-        for micro in range(accum):
-            offset = (step - 1) * batch + (micro * world + rank) * args.micro_batch
-            x, y = train.batch(offset, args.micro_batch, device)
-            ctx = wrapped.no_sync() if use_ddp and micro + 1 < accum else contextlib.nullcontext()
-            with ctx:
-                with torch.autocast(device.type, dtype=torch.bfloat16):
-                    loss = token_loss(wrapped(x), y)
-                (loss / accum).backward()
-            loss_sum += loss.detach() / accum
-        if world > 1 and not use_ddp:
+        with weight_cache(args.weight_cache_mib):
+            for micro in range(accum):
+                offset = (step - 1) * batch + (micro * world + rank) * args.micro_batch
+                x, y = train.batch(offset, args.micro_batch, device)
+                ctx = contextlib.nullcontext()
+                if micro + 1 < accum and use_ddp:
+                    ctx = wrapped.no_sync()
+                elif micro + 1 == accum and overlap is not None:
+                    ctx = overlap.final_microbatch()
+                with ctx:
+                    # Each BF16 projection is used once in the forward.
+                    # AMP's cast cache would retain another copy of the model.
+                    with torch.autocast(device.type, dtype=torch.bfloat16, cache_enabled=args.recipe != "bf16"):
+                        loss = token_loss(wrapped(x), y)
+                    (loss / accum).backward()
+                loss_sum += loss.detach() / accum
+        if world > 1 and args.grad_sync == "inplace":
             average_gradients_inplace(net, world)
         torch.nn.utils.clip_grad_norm_(net.parameters(), 1., error_if_nonfinite=True)
         optimizer.step()

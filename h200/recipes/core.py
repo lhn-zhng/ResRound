@@ -14,6 +14,7 @@ from statistics import NormalDist
 import math
 import hashlib
 import os
+from weakref import ref
 
 import torch
 from torch.nn import functional as F
@@ -381,12 +382,14 @@ def _te_rotation(device):
     return _signed_rotation(_te_signs(device))
 
 
-def te_backward(g, x, w):
+def te_backward(g, x, w, *, weight_t=None):
     """TE default: two-dimensional weights, rowwise SR dY, RHT16 on wgrad."""
     g = g.reshape(-1, g.shape[-1]).bfloat16()
     x = x.reshape(-1, x.shape[-1]).bfloat16()
-    w = w.bfloat16()
-    dx = quantize(g, stochastic=True, metadata=False).value @ quantize(w.T, tile=16, metadata=False).value.T
+    gq = quantize(g, stochastic=True, metadata=False).value
+    if weight_t is None:
+        weight_t = quantize(w.bfloat16().T, tile=16, metadata=False).value
+    dx = gq @ weight_t.T
     from .acceleration import enabled
     if enabled(g):
         matrix = _te_rotation(g.device)
@@ -412,11 +415,45 @@ _ABLATION = {
 }
 
 
+def _projection_weights(weight, recipe, tile, radius, use_packed, needs_master):
+    from .weight_cache import active_weight_cache
+    cache = active_weight_cache()
+    if cache is not None:
+        cached = cache.get(weight, recipe)
+        if cached is not None:
+            return cached
+    master = weight.bfloat16()
+    shared = recipe == "shared_residual"
+    peak = _absolute_max(master) if shared else None
+    quantized = quantize(master, tile=tile, radius=radius, amax=peak, metadata=shared)
+    projection, tail, effective = quantized.value, None, None
+    if shared:
+        if use_packed:
+            from .pair_fit import fit_pairs
+            projection, effective = fit_pairs(master, quantized, packed=True, peak=peak)
+        else:
+            main, tail, effective = shared_weights(master, quantized)
+            projection, tail = torch.cat((main, tail), 1), None
+    elif recipe == "dense_residual":
+        tail = quantize((master.float() - projection.float()).bfloat16(), metadata=False).value
+        effective = (projection.float() + tail.float()).bfloat16()
+    weight_t = None
+    if recipe in ("nvfp4", "sar") and cache is not None:
+        # The weights also use 16x16 scales on the transposed contraction.
+        # This quantization is deterministic and independent of dY's SR.
+        bytes_per_element = 4 if recipe == "nvfp4" else 6
+        if cache.fits(weight, weight.numel() * bytes_per_element):
+            weight_t = quantize(master.T, tile=16, metadata=False).value
+    result = projection, tail, effective, master if needs_master else None, weight_t
+    if cache is not None:
+        cache.put(weight, recipe, result)
+    return result
+
+
 class _Linear(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, recipe):
         xf = x.reshape(-1, x.shape[-1]).bfloat16()
-        w = weight.bfloat16()
         sar = recipe in _ABLATION or recipe in ('sar','strong_no_residual','shared_residual','dense_residual')
         strong = recipe in _ABLATION or recipe in ('strong_no_residual','shared_residual','dense_residual')
         quartet = recipe == 'quartet_ii'
@@ -425,47 +462,47 @@ class _Linear(torch.autograd.Function):
                                                3 if strong else 0, 1 if strong else 0))
         qx = quantize(dense, radius=xr, protect_zero=bool(xr), metadata=False)
         shared = recipe == "shared_residual"
-        peak = _absolute_max(w) if shared else None
-        qw = quantize(w, tile=tile, radius=wr, amax=peak, metadata=shared)
-        effective = qw.value
+        from .acceleration import enabled
+        pack = shared and xf.size(1) % 32 == 0 and enabled(weight)
+        projection, tail, effective, master, weight_t = _projection_weights(
+            weight, recipe, tile, wr, pack, needs_master=sar)
+        inputs = qx.value
         if shared:
-            from .acceleration import enabled
-            if xf.size(1) % 32 == 0 and qx.value.is_contiguous() and enabled(w):
+            if pack and inputs.is_contiguous():
                 from .forward_cuda import pack_activation
-                from .pair_fit import fit_pairs
-                wide, effective = fit_pairs(w, qw, packed=True, peak=peak)
-                wide_x = pack_activation(qx.value, qx.global_scale)
+                inputs = pack_activation(inputs, qx.global_scale)
             else:
-                main, tail, effective = shared_weights(w, qw)
-                pair_mean = .5 * (qx.value[:, ::2].float() + qx.value[:, 1::2].float())
+                pair_mean = .5 * (inputs[:, ::2].float() + inputs[:, 1::2].float())
                 xtail = quantize(pair_mean, global_scale=qx.global_scale, metadata=False).value
-                wide_x, wide = torch.cat((qx.value, xtail), 1), torch.cat((main, tail), 1)
-            y = wide_x @ wide.T
-        elif recipe == 'dense_residual':
-            tail = quantize((w.float()-qw.value.float()).bfloat16(), metadata=False).value
-            effective = (qw.value.float()+tail.float()).bfloat16()
-            y = torch.addmm(qx.value @ qw.value.T, qx.value, tail.T)
-        else:
-            y = qx.value @ qw.value.T
+                inputs = torch.cat((inputs, xtail), 1)
+        y = inputs @ projection.T
+        if tail is not None:
+            y = torch.addmm(y, inputs, tail.T)
         if protected is not None:
-            y = torch.addmm(y, protected, w.T)
+            y = torch.addmm(y, protected, master.T)
         # Strong recipes use original full X for dW; standalone Quartet requantizes Xq.
+        rounded = projection if effective is None else effective
         if recipe.endswith('_corrected'):
-            ctx.save_for_backward(qx.value, effective, protected, w)
+            ctx.save_for_backward(qx.value, rounded, protected, master)
+        elif recipe in ("nvfp4", "sar"):
+            # Keep checkpoint save metadata independent of whether this
+            # particular projection fit in the optional cache.
+            ctx.save_for_backward(xf, weight)
+            ctx.weight_t = ref(weight_t) if weight_t is not None else None
         else:
-            ctx.save_for_backward(qx.value if quartet else xf, effective if strong or quartet else w)
+            ctx.save_for_backward(qx.value if quartet else xf, rounded)
         ctx.recipe = recipe
         ctx.input_shape = x.shape
         ctx.input_dtype = x.dtype
         ctx.weight_dtype = weight.dtype
-        return y.reshape(*x.shape[:-1], w.shape[0])
+        return y.reshape(*x.shape[:-1], weight.size(0))
 
     @staticmethod
     def backward(ctx, grad):
         x,w,*aux = ctx.saved_tensors
         g = grad.reshape(-1,grad.shape[-1]).bfloat16()
         if ctx.recipe in ('nvfp4','sar'):
-            dx,dw = te_backward(g,x,w)
+            dx,dw = te_backward(g,x,w, weight_t=None if ctx.weight_t is None else ctx.weight_t())
         else:
             seed = _next_quartet_seed()
             rng = torch.Generator(device='cpu').manual_seed(seed)

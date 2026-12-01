@@ -8,6 +8,8 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
+from .recipes.weight_cache import checkpoint_context
+
 
 BASELINES = {"quartet_ii", "tetrajet_v2", "awr", "sar_awr"}
 REPORT_ABLATIONS = {f"sar_qii_{stage}_{family}" for stage in ("2d", "row16", "wscale", "joint")
@@ -123,14 +125,14 @@ class LanguageModel(nn.Module):
             angles = torch.cat([angles, angles], dim=-1)[:, None, :]
             rotary = (angles.cos().to(x.dtype), angles.sin().to(x.dtype))
         x = self.drop(x)
+        recompute_context = nullcontext
+        if self.recompute and self.training and self.recipe in BASELINES:
+            from .recipes.baselines import baseline_recompute
+            recompute_context = baseline_recompute
         for index, block in enumerate(self.blocks):
             if self.recompute and self.training and index < self.recompute_layers:
-                if self.recipe in BASELINES:
-                    from .recipes.baselines import baseline_recompute
-                    x = checkpoint(block, x, rotary, use_reentrant=False,
-                                   context_fn=lambda: (nullcontext(), baseline_recompute()))
-                else:
-                    x = checkpoint(block, x, rotary, use_reentrant=False)
+                x = checkpoint(block, x, rotary, use_reentrant=False,
+                               context_fn=lambda: checkpoint_context(recompute_context))
             else:
                 x = block(x, rotary)
         return self.head(self.norm(x))

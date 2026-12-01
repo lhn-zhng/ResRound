@@ -6,13 +6,14 @@ from unittest.mock import patch
 import torch
 from h200.model import CONFIGS, LanguageModel
 from h200.recipes.core import set_rounding_counter
+from h200.recipes.weight_cache import weight_cache
 from h200.train import token_loss
 
 
 @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 9,
                      "requires a Hopper or newer CUDA GPU")
 class AcceleratedTrainingTests(unittest.TestCase):
-    def _trajectory(self, mode, recipe):
+    def _trajectory(self, mode, recipe, cache_mib=0):
         cfg = CONFIGS["smoke"]
         with patch.dict(os.environ, H200_ACCEL=mode):
             torch.manual_seed(1234)
@@ -24,9 +25,10 @@ class AcceleratedTrainingTests(unittest.TestCase):
             losses = []
             for _ in range(2):
                 optimizer.zero_grad(set_to_none=True)
-                with torch.autocast("cuda", torch.bfloat16):
-                    loss = token_loss(net(tokens[:, :-1]), tokens[:, 1:])
-                loss.backward()
+                with weight_cache(cache_mib):
+                    with torch.autocast("cuda", torch.bfloat16):
+                        loss = token_loss(net(tokens[:, :-1]), tokens[:, 1:])
+                    loss.backward()
                 optimizer.step()
                 losses.append(loss.detach().cpu())
             net.eval()
@@ -34,6 +36,19 @@ class AcceleratedTrainingTests(unittest.TestCase):
                 losses.append(token_loss(net(tokens[:, :-1]), tokens[:, 1:]).cpu())
             return (torch.stack(losses), torch.cuda.get_rng_state(), torch.get_rng_state(),
                     {name: value.cpu() for name, value in net.state_dict().items()})
+
+    def test_weight_cache_matches_recomputation(self):
+        try:
+            for recipe in ("shared_residual", "nvfp4", "tetrajet_v2"):
+                with self.subTest(recipe=recipe):
+                    ref = self._trajectory("1", recipe)
+                    cached = self._trajectory("1", recipe, cache_mib=8)
+                    for left, right in zip(ref[:3], cached[:3], strict=True):
+                        torch.testing.assert_close(left, right, rtol=0, atol=0)
+                    for name, tensor in ref[3].items():
+                        torch.testing.assert_close(tensor, cached[3][name], rtol=0, atol=0)
+        finally:
+            set_rounding_counter(0)
 
     def test_matched_trajectories(self):
         try:

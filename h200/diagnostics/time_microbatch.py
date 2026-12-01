@@ -8,6 +8,7 @@ import torch
 
 from ..model import CONFIGS, RECIPES, LanguageModel
 from ..train import token_loss
+from ..recipes.weight_cache import weight_cache
 
 
 def main():
@@ -20,7 +21,10 @@ def main():
     parser.add_argument("--accumulation", type=int, default=1, help="microbatches in each timed group")
     parser.add_argument("--tetra-phase", choices=("initial", "mixed"), default="initial",
                         help="use a seeded frozen channel order to time the post-calibration mixed path")
+    parser.add_argument("--weight-cache-mib", type=int, default=0)
     args = parser.parse_args()
+    if args.weight_cache_mib < 0:
+        parser.error("weight-cache-mib must be nonnegative")
     if min(args.micro_batch, args.repeats, args.accumulation) < 1:
         parser.error("micro-batch, repeats and accumulation must be positive")
     if args.tetra_phase == "mixed" and args.recipe != "tetrajet_v2":
@@ -50,12 +54,13 @@ def main():
         start = time.monotonic()
         if events:
             events[0].record()
-        for j, micro in enumerate(tokens, 1):
-            with torch.autocast("cuda", torch.bfloat16):
-                loss = token_loss(model(micro[:, :-1]), micro[:, 1:])
-            (loss if args.accumulation == 1 else loss / args.accumulation).backward()
-            if events:
-                events[j].record()
+        with weight_cache(args.weight_cache_mib):
+            for j, micro in enumerate(tokens, 1):
+                with torch.autocast("cuda", torch.bfloat16, cache_enabled=args.recipe != "bf16"):
+                    loss = token_loss(model(micro[:, :-1]), micro[:, 1:])
+                (loss if args.accumulation == 1 else loss / args.accumulation).backward()
+                if events:
+                    events[j].record()
         torch.cuda.synchronize()
         elapsed = time.monotonic() - start
         if i == 0:
@@ -67,6 +72,7 @@ def main():
     print(json.dumps(dict(model=args.model, recipe=args.recipe, gpu=torch.cuda.get_device_name(),
                           micro_batch=args.micro_batch, sequence_length=config.context,
                           accumulation=args.accumulation, recompute_layers=model.recompute_layers,
+                          weight_cache_mib=args.weight_cache_mib,
                           tetra_phase=args.tetra_phase if args.recipe == "tetrajet_v2" else None,
                           warmup_s=warmup, samples_s=times, median_s=statistics.median(times),
                           microbatch_samples_s=micro_times,

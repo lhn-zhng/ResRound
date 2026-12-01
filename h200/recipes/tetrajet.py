@@ -10,6 +10,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .acceleration import enabled
+from .weight_cache import active_weight_cache
 
 
 _REPLAY = ContextVar("tetrajet_replay", default=False)
@@ -123,32 +124,64 @@ def _mm(a, b):
     return torch.mm(a.bfloat16(), b.bfloat16().T).float()
 
 
+def _tetra_weights(weight, dtype, low, high, layout):
+    cache = active_weight_cache()
+    key = ("tetrajet_v2", dtype, layout)
+    if cache is not None:
+        cached = cache.get(weight, key)
+        if cached is not None:
+            return cached
+    mixed = high.numel() != 0
+    w8 = None
+    fused = weight.dtype in (torch.bfloat16, torch.float32) and dtype == torch.bfloat16 and enabled(weight)
+    if fused:
+        from .tetra_cuda import quantize
+        w4 = quantize(weight, order=low if mixed else None, weight=True)
+        if mixed:
+            w8 = quantize(weight, order=high, mx=True, weight=True)
+    else:
+        source = weight.to(dtype)
+        w4 = _qdq(source[:, low] if mixed else source)
+        if mixed:
+            w8 = _mxfp8(source[:, high])
+    if mixed:
+        # Backward rotates each input channel across output channels.
+        # Assemble that layout directly so the rotation can read it in place.
+        wq_t = torch.empty(weight.shape[::-1], device=weight.device, dtype=torch.float32)
+        wq_t[low] = w4.T
+        wq_t[high] = w8.T
+        wq = wq_t.T
+    else:
+        wq = w4
+    # The decoded forward operands enter BF16 GEMMs. The decoded weights
+    # retained for the backward rotation still need the original FP32 values.
+    result = w4.bfloat16(), None if w8 is None else w8.bfloat16(), wq
+    if cache is not None:
+        cache.put(weight, key, result)
+    return result
+
+
 class _TetraFunction(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, bias, low, high):
+    def forward(ctx, x, weight, bias, low, high, layout):
         flat = x.reshape(-1, x.size(-1))
         mixed = high.numel() != 0
         if enabled(flat) and mixed:
             from .tetra_cuda import quantize
-            x4, w4 = quantize(flat, order=low), quantize(weight, order=low)
-            x8, w8 = quantize(flat, order=high, mx=True), quantize(weight, order=high, mx=True)
+            x4 = quantize(flat, order=low)
+            x8 = quantize(flat, order=high, mx=True)
         else:
             x4 = _qdq(flat[:, low] if mixed else flat)
-            w4 = _qdq(weight[:, low] if mixed else weight)
-            if mixed:
-                x8, w8 = _mxfp8(flat[:, high]), _mxfp8(weight[:, high])
+            x8 = _mxfp8(flat[:, high]) if mixed else x.new_empty(0)
+        w4, w8, wq = _tetra_weights(weight, x.dtype, low, high, layout)
         out = _mm(x4, w4)
         if mixed:
             out += _mm(x8, w8)
-            wq = torch.empty_like(weight, dtype=torch.float32)
-            wq[:, low] = w4
-            wq[:, high] = w8
-        else:
-            wq, x8 = w4, x.new_empty(0)
         ctx.save_for_backward(x4, wq, x8, low, high)
         # Match source draw order: seed_dw first, seed_dx second.
         ctx.seeds = torch.randint(0, 2**32, (2,), dtype=torch.int64, device="cpu").tolist()
         ctx.input_shape, ctx.bias, ctx.input_dtype = x.shape, bias is not None, x.dtype
+        ctx.weight_dtype = weight.dtype
         if bias is not None:
             out += bias
         return out.reshape(*x.shape[:-1], -1).bfloat16()
@@ -173,13 +206,16 @@ class _TetraFunction(torch.autograd.Function):
         dx = _mm(rotated(g, sx), rotated(wq.T, sx))
         dw4 = _mm(rotated(g.T, sw), rotated(x4.T, sw))
         if high.numel():
-            dw = torch.empty_like(wq)
+            dw = torch.empty_like(wq, memory_format=torch.contiguous_format)
             dw[:, low] = dw4
             dw[:, high] = _mm(mx(g.T), mx(x8.T))
         else:
             dw = dw4
         db = g.float().sum(0) if ctx.bias else None
-        return dx.reshape(ctx.input_shape).to(ctx.input_dtype), dw, db, None, None
+        # Preserve the gradient cast made by the original BF16 weight
+        # conversion before it accumulated into the master parameter.
+        dw = dw.to(ctx.input_dtype).to(ctx.weight_dtype)
+        return dx.reshape(ctx.input_shape).to(ctx.input_dtype), dw, db, None, None, None
 
 
 class TetraLinear(nn.Linear):
@@ -223,8 +259,9 @@ class TetraLinear(nn.Linear):
                 self.calibration_batch.add_(x.detach().reshape(-1, x.size(-1)).float().norm(dim=0))
         low, high = self.channel_indices()
         dtype = torch.bfloat16 if torch.is_autocast_enabled(x.device.type) else x.dtype
-        return _TetraFunction.apply(x.to(dtype), self.weight.to(dtype),
-                                    self.bias.to(dtype) if self.bias is not None else None, low, high)
+        layout = (self.channel_order, self.channel_order._version, self._ranking_phase, self.high_count)
+        return _TetraFunction.apply(x.to(dtype), self.weight,
+                                    self.bias.to(dtype) if self.bias is not None else None, low, high, layout)
 
     @torch.no_grad()
     def after_step(self, step, *, calibration_updated=False):

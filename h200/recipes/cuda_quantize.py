@@ -60,7 +60,9 @@ def _quantize_blocks(
               + (norm > 2.) + (norm > 3.) + (norm > 4.))
         hi = tl.where(norm != norm, 7, hi)
         lo = hi - 1
-        probability = tl.div_rn(norm - _level(lo), _level(hi) - _level(lo))
+        # Intervals have widths .5, 1, 1 and 2. Power-of-two multiplication
+        # keeps the same FP32 rounding as division by the corresponding width.
+        probability = (norm - _level(lo)) * tl.where(hi <= 4, 2., tl.where(hi == 7, .5, 1.))
         offsets = row[:, None, None].to(tl.int64) * tl.cdiv(COLS, 16) * 16 + col[None, :, :]
         noise = tl.load(NOISE + offsets, mask=valid, other=0.)
         code = lo + (noise < probability).to(tl.int32)
@@ -115,13 +117,22 @@ def quantize_blocks(x, global_scale, refit, tile, radius, protect_zero, inherite
     # The reference draws uniform FP32 noise in contiguous padded chunks.
     # Keep its launch boundaries (and hence Philox offsets) so checkpoint
     # replay and the global torch CUDA RNG stream remain identical.
-    step = max(16, (2**20 // padded_cols // 16) * 16) if stochastic else rows
+    rng_rows = max(16, (2**20 // padded_cols // 16) * 16) if stochastic else rows
+    step = rng_rows * 8 if stochastic else rows
     with torch.cuda.device(x.device):
+        if stochastic:
+            noise = torch.empty((min(step, rows), nscales, 16), device=x.device, dtype=torch.float32)
+        else:
+            noise = x
         for start in range(0, rows, step):
             end = min(rows, start + step)
             n = end - start
-            noise = (torch.rand((n, nscales, 16), device=x.device, dtype=torch.float32)
-                     if stochastic else x)
+            if stochastic:
+                for row in range(0, n, rng_rows):
+                    # Keep the reference draw sizes in the same order while
+                    # amortizing the quantization launch over several draws.
+                    rand = noise[row:min(row + rng_rows, n)]
+                    torch.rand(rand.shape, out=rand)
             grid = (triton.cdiv(cols, 16 * groups) * triton.cdiv(n, tile),)
             _quantize_blocks[grid](
                 x[start:end], global_scale, refit, values[start:end], codes[start:end] if metadata else x,

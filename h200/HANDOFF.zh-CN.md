@@ -86,27 +86,35 @@ for layers in 32 28 24 16; do
     --model 7b --recipe shared_residual --micro-batch 4 --recompute-layers "$layers"
 done
 H200_ACCEL=1 "$PYTHON" -m h200.diagnostics.time_microbatch \
-  --model 7b --recipe awr --micro-batch 4 --accumulation 4
-H200_ACCEL=1 "$PYTHON" -m h200.diagnostics.time_microbatch \
   --model 7b --recipe tetrajet_v2 --micro-batch 4 --tetra-phase mixed
 ```
 
-AWR 和 SAR+AWR 每组 4 个微批都会重新拟合一次，输出的 `microbatch_samples_s` 可区分首次拟合与后续三次复用。TetraJet 的 `mixed` 测试使用固定种子的通道排列，复现冻结通道后的算子形状，正式训练会根据各层实测的校准统计选择通道。
+TetraJet 的 `mixed` 测试使用固定种子的通道排列，复现冻结通道后的算子形状，正式训练会根据各层实测的校准统计选择通道。
 
 选好能留出显存余量的重算层数，用前面的 4 节点训练命令给各组使用相同的 `--recompute-layers N`、数据和批大小。按 `metrics.jsonl` 的 `train.tokens_per_second` 换算每步秒数，7B、全局批 512 时为 `1048576 / tokens_per_second`。排期可取预热后 20 步的整步中位数和 P90，另计验证、写盘及 TetraJet 校准和重置窗口的开销。4000 步训练的 GPU 小时为 `4000 × 整步秒数 × 32 / 3600`。已测的源机数值和计时口径见[验收记录](VALIDATION.zh-CN.md)。
+
+比较通信时，沿用相同的 32 卡、数据、全局批和重算层数，分别跑 `--grad-sync inplace` 与 `--grad-sync overlap`。后者在最后一个微批反向时按固定参数顺序启动 NCCL 归约，等所有梯度归约完成后再裁剪和更新。恢复训练时沿用同一同步方式。
+
+`--weight-cache-mib` 控制每卡在一个优化器步内可复用的确定性权重，默认 0。可以先试 `4096`，再按实测吞吐和每个 rank 的峰值显存尝试 `16384`。对照测量示例覆盖 4 个微批及其中的重算。
+
+```bash
+for mib in 0 4096 16384; do
+  H200_ACCEL=1 "$PYTHON" -m h200.diagnostics.time_microbatch \
+    --model 7b --recipe shared_residual --micro-batch 4 --accumulation 4 --weight-cache-mib "$mib"
+done
+```
 
 ## 4. 配方和正式对比
 
 | 标识 | 用途 |
 |---|---|
 | `bf16`，`nvfp4`，`sar` | 同期 BF16、基础 NVFP4 数值仿真、旧稿 SAR |
-| `awr`，`sar_awr` | 旧稿 AWR 单项和 ResRound 组合 |
 | `quartet_ii`，`tetrajet_v2` | AAAI 主表的外部训练对手 |
 | `strong_no_residual`，`shared_residual`，`dense_residual` | 同一后期 SAR、Quartet-II、逐行 16 和联合尺度配方下，只改变权重残差 |
 | `sar_qii_{2d,row16,wscale,joint}_corrected` | 报告早期收敛消融：原分组、逐行 16、权重搜尺度、联合搜尺度，采用带 SAR 掩码修正的反向 |
 | `sar_qii_{2d,row16,wscale,joint}_full` | 后期消融采用完整输入计算 WGRAD；joint 对应后期无残差组 |
 
-优先在 7B 跑 `bf16`、`strong_no_residual` 和 `shared_residual`，保持数据、学习率、并行设置和验证位置相同。每条配置可由一个完整独占作业运行。公开基座继续预训练可加 `--init-hf /shared/models/llama2-7b`（本地 HF safetensors，含 config 和全部分片），标明继续预训练。原 7B 协议从零初始化，只需 tokenizer 和训练数据。345M 使用单独 GPT-2 词表及 OpenWebText 数据路径。1.24B 选 `--model 1p24b`，原实验为 22 层、2048 隐藏维、RefinedWeb、JetMoE tokenizer、全局 batch 256 和 47,684 步。不同模型的 token IDs 不能混用。
+优先在 7B 跑 `bf16`、`strong_no_residual` 和 `shared_residual`，同期覆盖 `quartet_ii`、`tetrajet_v2` 两个外部基线。保持数据、学习率、并行设置和验证位置相同。每条配置可由一个完整独占作业运行。公开基座继续预训练可加 `--init-hf /shared/models/llama2-7b`（本地 HF safetensors，含 config 和全部分片），标明继续预训练。原 7B 协议从零初始化，只需 tokenizer 和训练数据。345M 使用单独 GPT-2 词表及 OpenWebText 数据路径。1.24B 选 `--model 1p24b`，原实验为 22 层、2048 隐藏维、RefinedWeb、JetMoE tokenizer、全局 batch 256 和 47,684 步。不同模型的 token IDs 不能混用。
 
 TetraJet-v2 包含校准窗口和较晚启动的 OsciReset。短 smoke 验证代码通路；要据此复现正式配方，须检查训练时长是否覆盖其阶段并记录设置。`H200_TETRA_RESET_START` 控制重置策略的开始步，345M 默认 11000、1.24B 默认 30400，0 关闭；7B 如改动要在所有报告中注明。用 `python -m h200.train --help` 查看训练参数。
 
