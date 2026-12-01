@@ -275,11 +275,16 @@ def run():
     groups = [{"params": [p for p in net.parameters() if p.ndim > 1], "weight_decay": .1},
               {"params": [p for p in net.parameters() if p.ndim <= 1], "weight_decay": 0.}]
     options = dict(lr=3e-4, betas=(.9, .95), eps=1e-8, foreach=False)
+    from .optimizer import adamw_class
+    optimizer_class = adamw_class(net.embedding.weight)
     if world > 1:
         from torch.distributed.optim import ZeroRedundancyOptimizer
-        optimizer = ZeroRedundancyOptimizer(groups, optimizer_class=torch.optim.AdamW, **options)
+        # Broadcast one contiguous weight shard per owner in the non-DDP modes.
+        shard_views = optimizer_class is not torch.optim.AdamW and not use_ddp
+        optimizer = ZeroRedundancyOptimizer(groups, optimizer_class=optimizer_class,
+                                            parameters_as_bucket_view=shard_views, **options)
     else:
-        optimizer = torch.optim.AdamW(groups, **options)
+        optimizer = optimizer_class(groups, **options)
     if restored:
         state = torch.load(restored / f"rank-{rank:04d}.pt", map_location="cpu", weights_only=True)
         (optimizer.optim if world > 1 else optimizer).load_state_dict(state["optimizer"])

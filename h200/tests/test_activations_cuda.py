@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import torch
 
-from h200.recipes.activations import RMSNorm, rotary_qk, swiglu
+from h200.recipes.activations import RMSNorm, rotary_qk, split_qkv, swiglu
 
 
 @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 9,
@@ -53,6 +53,9 @@ class ActivationTests(unittest.TestCase):
             return rotary_qk(q, k, cos, sin)
 
         self.check_paths(apply, values, (dq, dk))
+
+        dv = torch.randn_like(dk)
+        self.check_paths(lambda x: split_qkv(x, (cos, sin)), values, (dq, dk, dv))
 
     def test_rms_norm(self):
         rng = torch.Generator(device="cuda").manual_seed(723)

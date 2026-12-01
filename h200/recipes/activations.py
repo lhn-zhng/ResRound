@@ -42,3 +42,19 @@ def rotary_qk(q, k, cos, sin):
         return x * cos + torch.cat((-hi, lo), -1) * sin
 
     return rotate(q), rotate(k)
+
+
+def split_qkv(qkv, rotary):
+    if rotary is None:
+        return qkv.unbind(3)
+    cos, sin = rotary
+    width = qkv.shape[-1]
+    if (qkv.ndim == 5 and qkv.size(3) == 3 and qkv.dtype == cos.dtype == sin.dtype == torch.bfloat16
+            and qkv.device == cos.device == sin.device
+            and width in (32, 64, 128) and qkv.is_contiguous() and 0 < qkv.numel() <= 2**31 - 1
+            and cos.shape == sin.shape == (qkv.shape[1], 1, width) and cos.is_contiguous() and sin.is_contiguous()
+            and not (cos.requires_grad or sin.requires_grad) and enabled(qkv)):
+        from .activation_cuda import rotary_qkv
+        return rotary_qkv(qkv, cos, sin)
+    q, k, v = qkv.unbind(3)
+    return (*rotary_qk(q, k, cos, sin), v)

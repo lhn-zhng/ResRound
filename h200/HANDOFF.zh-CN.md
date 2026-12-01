@@ -35,7 +35,7 @@ export H200_ACCEL=1
 
 如果只想先在一张卡上复测性能，可运行 `H200_ACCEL=1 python -m h200.diagnostics.time_microbatch --model 7b --recipe shared_residual --micro-batch 4`，得到完整单微批前反向的预热和稳定耗时。
 
-本版在 `H200_ACCEL=1` 下自动启用 Llama RMSNorm 融合。源机上的配对结果包括八种完整 7B 配方、相同缓存预算和峰值显存。公司 32 卡步时以现场测量为准。[移植验收记录](VALIDATION.zh-CN.md#第七轮融合-llama-rmsnorm)
+随包 PyTorch 2.8 在 `H200_ACCEL=1` 下自动启用融合 AdamW。多卡 `overlap` 和 `inplace` 模式按更新分片广播权重，原有 checkpoint 可以继续恢复。源机上的配对结果包含八种完整 7B 配方的双卡整步时间。公司 32 卡步时以现场测量为准。[移植验收记录](VALIDATION.zh-CN.md#第八轮优化训练整步)
 
 正式作业在每个节点设置 `H200_ACCEL=1`。检查预检 JSON 中的 `quantization_kernels` 为 `triton`。首次运行会为当前 GPU 和张量形状生成本地内核，测速时单独记录首次编译开销。初次编译需要宿主 C 编译器；没有 GCC/Clang 的镜像可解包随附的 `resround-h200-compiler.tar.xz`，按[离线编译器配置](env/README.md)设置 `CC` 后重跑预检。默认 `auto` 在检测到不兼容设备或不可用工具链时会提示并使用参考后端。`H200_ACCEL=0` 可强制使用 PyTorch 参考实现进行数值对照。逐位核查时，两边都加 `--deterministic`，用同一随机种子、微批和同步方式，并在恢复时保留该选项。常规 CUDA 注意力反向的归约顺序会影响舍入，即使重跑原实现也会造成梯度差异。
 

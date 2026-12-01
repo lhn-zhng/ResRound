@@ -9,7 +9,7 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
-from .recipes.activations import RMSNorm, rotary_qk, swiglu
+from .recipes.activations import RMSNorm, split_qkv, swiglu
 from .recipes.weight_cache import ProjectionReplayBudget, checkpoint_context
 
 
@@ -75,9 +75,8 @@ class Block(nn.Module):
         b, t, w = x.shape
         d = w // self.cfg.heads
         # Megatron stores Q, K, V consecutively within each attention head.
-        q, k, v = self.qkv(self.input_norm(x)).reshape(b, t, self.cfg.heads, 3, d).unbind(3)
-        if rotary is not None:
-            q, k = rotary_qk(q, k, *rotary)
+        qkv = self.qkv(self.input_norm(x)).reshape(b, t, self.cfg.heads, 3, d)
+        q, k, v = split_qkv(qkv, rotary)
         attn = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
                                                dropout_p=self.cfg.dropout if self.training else 0., is_causal=True)
         return x + self.dropout(self.proj(attn.transpose(1, 2).reshape(b, t, w)))

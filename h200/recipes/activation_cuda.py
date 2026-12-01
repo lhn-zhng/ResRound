@@ -221,7 +221,7 @@ def swiglu(x):
 
 
 @triton.jit
-def _rotary_lane(X, Cos, Sin, Y, idx, mask,
+def _rotary_lane(X, Cos, Sin, idx, mask,
                  S: tl.constexpr, H: tl.constexpr, D: tl.constexpr,
                  SB: tl.constexpr, SS: tl.constexpr, SH: tl.constexpr, SD: tl.constexpr,
                  BACKWARD: tl.constexpr):
@@ -242,7 +242,7 @@ def _rotary_lane(X, Cos, Sin, Y, idx, mask,
         rotated = tl.where(d < D // 2, -b, b) * sin
     direct = (a * cos).to(tl.bfloat16).to(tl.float32)
     rotated = rotated.to(tl.bfloat16).to(tl.float32)
-    tl.store(Y + idx, direct + rotated, mask)
+    return direct + rotated
 
 
 @triton.jit
@@ -253,9 +253,32 @@ def _rotary_kernel(Q, K, Cos, Sin, Yq, Yk, N, S: tl.constexpr,
                    BACKWARD: tl.constexpr, B: tl.constexpr):
     idx = tl.program_id(0) * B + tl.arange(0, B)
     if tl.program_id(1) == 0:
-        _rotary_lane(Q, Cos, Sin, Yq, idx, idx < N, S, H, D, QB, QS, QH, QD, BACKWARD)
+        q = _rotary_lane(Q, Cos, Sin, idx, idx < N, S, H, D, QB, QS, QH, QD, BACKWARD)
+        tl.store(Yq + idx, q, idx < N)
     else:
-        _rotary_lane(K, Cos, Sin, Yk, idx, idx < N, S, H, D, KB, KS, KH, KD, BACKWARD)
+        k = _rotary_lane(K, Cos, Sin, idx, idx < N, S, H, D, KB, KS, KH, KD, BACKWARD)
+        tl.store(Yk + idx, k, idx < N)
+
+
+@triton.jit
+def _rotary_qkv_gradient(Q, K, V, Cos, Sin, Out, N, S: tl.constexpr,
+                         H: tl.constexpr, D: tl.constexpr,
+                         QB: tl.constexpr, QS: tl.constexpr, QH: tl.constexpr, QD: tl.constexpr,
+                         KB: tl.constexpr, KS: tl.constexpr, KH: tl.constexpr, KD: tl.constexpr,
+                         VB: tl.constexpr, VS: tl.constexpr, VH: tl.constexpr, VD: tl.constexpr,
+                         B: tl.constexpr):
+    i = tl.program_id(0) * B + tl.arange(0, B)
+    col = i % D
+    out = (i // D).to(tl.int64) * (3 * D) + col
+    dq = _rotary_lane(Q, Cos, Sin, i, i < N, S, H, D, QB, QS, QH, QD, True)
+    dk = _rotary_lane(K, Cos, Sin, i, i < N, S, H, D, KB, KS, KH, KD, True)
+    batch = i // (S * H * D)
+    seq = i // (H * D) % S
+    head = i // D % H
+    value = tl.load(V + batch.to(tl.int64) * VB + seq * VS + head * VH + col * VD, i < N, 0.)
+    tl.store(Out + out, dq, i < N)
+    tl.store(Out + out + D, dk, i < N)
+    tl.store(Out + out + 2 * D, value, i < N)
 
 
 def _rotate(q, k, cos, sin, backward):
@@ -283,3 +306,28 @@ class _Rotary(torch.autograd.Function):
 
 def rotary_qk(q, k, cos, sin):
     return _Rotary.apply(q, k, cos, sin)
+
+
+class _RotaryQKV(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, qkv, cos, sin):
+        q, k, v = qkv.unbind(3)
+        ctx.save_for_backward(cos, sin)
+        q, k = _rotate(q, k, cos, sin, False)
+        return q, k, v
+
+    @staticmethod
+    def backward(ctx, grad_q, grad_k, grad_v):
+        cos, sin = ctx.saved_tensors
+        batch, seq, heads, dim = grad_q.shape
+        packed = torch.empty((batch, seq, heads, 3, dim), device=grad_q.device, dtype=grad_q.dtype)
+        # Write directly into the interleaved gradient of the QKV projection.
+        with torch.cuda.device(grad_q.device):
+            _rotary_qkv_gradient[(triton.cdiv(grad_q.numel(), 1024),)](
+                grad_q, grad_k, grad_v, cos, sin, packed, grad_q.numel(), seq, heads, dim,
+                *grad_q.stride(), *grad_k.stride(), *grad_v.stride(), 1024, enable_fp_fusion=False)
+        return packed, None, None
+
+
+def rotary_qkv(qkv, cos, sin):
+    return _RotaryQKV.apply(qkv, cos, sin)
