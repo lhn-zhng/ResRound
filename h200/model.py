@@ -9,7 +9,7 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
-from .recipes.activations import rotary_qk, swiglu
+from .recipes.activations import RMSNorm, rotary_qk, swiglu
 from .recipes.weight_cache import ProjectionReplayBudget, checkpoint_context
 
 
@@ -62,7 +62,7 @@ class Block(nn.Module):
     def __init__(self, cfg, recipe):
         super().__init__()
         self.cfg = cfg
-        norm = nn.LayerNorm if cfg.gpt2 else nn.RMSNorm
+        norm = nn.LayerNorm if cfg.gpt2 else RMSNorm
         self.input_norm = norm(cfg.width, eps=1e-5)
         self.post_attention_norm = norm(cfg.width, eps=1e-5)
         self.qkv = Projection(cfg.width, cfg.width * 3, cfg.gpt2, recipe, "qkv")
@@ -113,7 +113,7 @@ class LanguageModel(nn.Module):
         self.position = nn.Embedding(cfg.context, cfg.width) if cfg.gpt2 else None
         self.drop = nn.Dropout(cfg.dropout)
         self.blocks = nn.ModuleList(Block(cfg, recipe) for _ in range(cfg.layers))
-        self.norm = (nn.LayerNorm if cfg.gpt2 else nn.RMSNorm)(cfg.width, eps=1e-5)
+        self.norm = (nn.LayerNorm if cfg.gpt2 else RMSNorm)(cfg.width, eps=1e-5)
         self.head = nn.Linear(cfg.width, cfg.vocab, bias=False)
         if cfg.gpt2:
             self.head.weight = self.embedding.weight

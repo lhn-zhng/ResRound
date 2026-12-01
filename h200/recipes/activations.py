@@ -1,8 +1,21 @@
 """Select the fused Llama activation operators on supported CUDA inputs."""
 import torch
+from torch import nn
 from torch.nn import functional as F
 
 from .acceleration import enabled
+
+
+class RMSNorm(nn.RMSNorm):
+    def forward(self, x):
+        if (x.ndim == 3 and x.dtype == torch.bfloat16 and x.is_contiguous()
+                and 0 < x.numel() <= 2**31 - 1 and self.normalized_shape == (x.size(-1),)
+                and x.size(-1) in (128, 2048, 4096) and self.eps is not None
+                and self.weight is not None and self.weight.dtype == torch.float32
+                and self.weight.device == x.device and self.weight.is_contiguous() and enabled(x)):
+            from .activation_cuda import rms_norm
+            return rms_norm(x, self.weight, self.eps)
+        return super().forward(x)
 
 
 def swiglu(x):
