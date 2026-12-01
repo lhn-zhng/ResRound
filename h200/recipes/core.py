@@ -76,6 +76,21 @@ def quantize(x, *, tile=1, radius=0, protect_zero=False, global_scale=None,
     # Triton constant-folds /2688 in the fitter to a multiply; the baseline
     # producer forms the true divide. One ULP matters at E2M1 midpoints.
     refit_global = amax * (1./2688.) if radius and amax is not None else global_scale
+    # Direct differentiable use remains in torch. The fused search supports
+    # complete channel blocks; other shapes retain the padded reference path.
+    from .acceleration import enabled
+    stochastic_supported = tile == 1 and radius == 0 and not four_six
+    if (rows and cols and cols % 16 == 0 and x.dtype in (torch.bfloat16, torch.float32)
+            and radius in (0, 1, 3) and not (four_six and radius)
+            and (not stochastic or stochastic_supported)
+            and global_scale.shape == () and global_scale.dtype == torch.float32
+            and global_scale.device == x.device
+            and not (torch.is_grad_enabled() and (x.requires_grad or global_scale.requires_grad))
+            and enabled(x)):
+        from .cuda_quantize import quantize_blocks
+        value, codes, scales = quantize_blocks(
+            x, global_scale, refit_global, tile, radius, protect_zero, inherited, four_six, stochastic)
+        return Quantized(value, codes, scales, global_scale)
     width = math.ceil(cols / 16) * 16
     data = torch.empty_like(x, dtype=torch.bfloat16)
     code_store = torch.empty_like(x, dtype=torch.int8)
@@ -135,6 +150,11 @@ def shared_weights(w, primary):
     rows, cols = w.shape
     if cols % 32:
         raise ValueError("Shared residual requires a contraction width divisible by 32")
+    from .acceleration import enabled
+    if (not (torch.is_grad_enabled() and (w.requires_grad or primary.scale.requires_grad
+                                        or primary.global_scale.requires_grad)) and enabled(w)):
+        from .pair_fit import fit_pairs
+        return fit_pairs(w, primary)
     main = torch.empty_like(w, dtype=torch.bfloat16)
     offsets = torch.empty((rows, cols//2), device=w.device, dtype=torch.bfloat16)
     step = max(1, 2**19 // cols)
@@ -176,7 +196,7 @@ def shared_weights(w, primary):
 
 
 @lru_cache(maxsize=32)
-def _hadamard(size, device):
+def _hadamard_transpose(size, device):
     h = torch.ones((1,1), dtype=torch.float32, device=device)
     while h.size(0) < size:
         positive = torch.cat((h, h), dim=-1)
@@ -187,20 +207,20 @@ def _hadamard(size, device):
         order = [base + 4*tile + j for base in (0,64) for tile in range(4)
                  for j in (0,1,2,3,16,17,18,19,32,33,34,35,48,49,50,51)]
         h = h[order]
-    return (h/math.sqrt(size)).bfloat16()
+    return (h/math.sqrt(size)).bfloat16().T.contiguous()
 
 
 def _rotate(x, signs):
     size = signs.numel()
     padded = F.pad(x, (0, (-x.shape[-1]) % size))
-    h = _hadamard(size, x.device)
+    ht = _hadamard_transpose(size, x.device)
     # The native RHT kernel keeps FP32 products before EDEN quantization.
     # BF16-rounded Hadamard entries and BF16 inputs are exactly representable.
     with torch.autocast(device_type=x.device.type, enabled=False):
         signed = (padded.reshape(-1,size) * signs.to(torch.bfloat16)).bfloat16()
         if x.is_cuda:
-            return torch.mm(signed, h.T.contiguous(), out_dtype=torch.float32).reshape_as(padded)
-        return (signed.float() @ h.T.float()).reshape_as(padded)
+            return torch.mm(signed, ht, out_dtype=torch.float32).reshape_as(padded)
+        return (signed.float() @ ht.float()).reshape_as(padded)
 
 
 def _key(*parts):
@@ -236,6 +256,13 @@ def _scale_thresholds(seed, groups, device):
 def _eden(x, seed):
     """Native group's preliminary FP32 scale (4 mantissa bits, RTZ) and MS-EDEN."""
     rows,width = x.shape
+    from .acceleration import enabled
+    if (x.is_cuda and x.dtype == torch.float32 and x.is_contiguous()
+            and not (torch.is_grad_enabled() and x.requires_grad)
+            and rows and width and width % 16 == 0 and x.numel() <= 2**31 - 1 and enabled(x)):
+        from .eden_cuda import eden
+        with torch.cuda.device(x.device):
+            return eden(x, seed)
     codes = torch.empty_like(x,dtype=torch.int8)
     scales = torch.empty((rows,width//16,1),device=x.device,dtype=torch.float32)
     step = max(1,2**20//width)
@@ -362,7 +389,7 @@ class _Linear(torch.autograd.Function):
         else:
             seed = _next_quartet_seed()
             rng = torch.Generator(device='cpu').manual_seed(seed)
-            signs = (torch.randint(0,2,(128,),generator=rng)*2-1).to(x.device)
+            signs = (torch.randint(0,2,(128,),generator=rng)*2-1).to(x.device, non_blocking=True)
             dx = _qii_product(g,w.T,signs,_key(seed,'g'),_key(seed,'w'))
             dw = _qii_product(g.T,x.T,signs,_key(seed,'gt'),_key(seed,'xt'))
             if aux:

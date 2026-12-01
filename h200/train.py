@@ -3,6 +3,7 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+from itertools import chain
 import json
 import math
 import os
@@ -30,6 +31,10 @@ def arguments():
     p.add_argument("--stop-after", type=int, help="checkpoint at this step without changing the LR schedule")
     p.add_argument("--micro-batch", type=int, default=1)
     p.add_argument("--global-batch", type=int)
+    p.add_argument("--grad-sync", choices=["ddp", "inplace"], default="ddp",
+                   help="inplace averages gradients after accumulation without DDP buckets")
+    p.add_argument("--deterministic", action="store_true",
+                   help="use deterministic PyTorch algorithms for paired numerical checks")
     p.add_argument("--seed", type=int)
     p.add_argument("--resume", action="store_true", help="resume most recent completed checkpoint")
     p.add_argument("--init-hf", type=Path, help="local Llama-2 7B HF weights, for continued pretraining")
@@ -45,6 +50,28 @@ def token_loss(logits, labels):
 def barrier():
     if dist.is_initialized():
         dist.barrier()
+
+@torch.no_grad()
+def broadcast_model(model):
+    for tensor in chain(model.parameters(), model.buffers()):
+        if tensor.numel():
+            dist.broadcast(tensor, src=0)
+
+
+@torch.no_grad()
+def average_gradients_inplace(model, world):
+    # The trainer uses every trainable parameter on every rank. Check once
+    # before ordered collectives so a missing gradient cannot hang a peer.
+    params = [p for p in model.parameters() if p.requires_grad]
+    ready = torch.tensor(int(all(p.grad is not None for p in params)),
+                         dtype=torch.int32, device=params[0].device)
+    dist.all_reduce(ready, op=dist.ReduceOp.MIN)
+    if not ready.item():
+        raise RuntimeError("inplace gradient sync requires a gradient for every trainable parameter")
+    for p in params:
+        p.grad.div_(world)
+        dist.all_reduce(p.grad)
+
 
 def fingerprint(directory):
     if directory is None:
@@ -85,6 +112,9 @@ def save(root, net, optimizer, rank, world, device, step, signature):
 
 def run():
     args = arguments()
+    if args.deterministic:
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+        torch.use_deterministic_algorithms(True)
     world = int(os.environ.get("WORLD_SIZE", "1"))
     rank = int(os.environ.get("RANK", "0"))
     local = int(os.environ.get("LOCAL_RANK", "0"))
@@ -119,6 +149,10 @@ def run():
     valid = Windows(args.data / "val.bin" if args.data else None, cfg.context, cfg.vocab, seed + 2000000000)
     signature = dict(model=args.model, recipe=args.recipe, seed=seed, steps=steps, batch=batch, micro=args.micro_batch,
                      world=world, data=fingerprint(args.data), recompute=not args.no_recompute, eval_batches=args.eval_batches)
+    if args.deterministic:
+        signature["deterministic"] = True
+    if args.grad_sync != "ddp":
+        signature["grad_sync"] = args.grad_sync
     if args.recipe == "tetrajet_v2":
         signature["reset_start"] = int(os.environ.setdefault(
             "H200_TETRA_RESET_START", "30400" if args.model == "1p24b" else "11000"))
@@ -154,8 +188,11 @@ def run():
         start = info["step"]
         net.load_state_dict(torch.load(restored / "weights.pt", map_location="cpu", weights_only=True, mmap=True))
     torch.manual_seed(seed + rank)
+    use_ddp = world > 1 and args.grad_sync == "ddp"
+    if world > 1 and not use_ddp:
+        broadcast_model(net)
     wrapped = DDP(net, device_ids=[local] if device.type == "cuda" else None,
-                  gradient_as_bucket_view=True, broadcast_buffers=False) if world > 1 else net
+                  gradient_as_bucket_view=True, broadcast_buffers=False) if use_ddp else net
     groups = [{"params": [p for p in net.parameters() if p.ndim > 1], "weight_decay": .1},
               {"params": [p for p in net.parameters() if p.ndim <= 1], "weight_decay": 0.}]
     options = dict(lr=3e-4, betas=(.9, .95), eps=1e-8, foreach=False)
@@ -179,7 +216,11 @@ def run():
             print(row, flush=True)
             with (output / "metrics.jsonl").open("a") as f:
                 f.write(row + "\n")
-    record(dict(event="start", backend="bf16_matmul_qdq", rank_count=world, device=str(device),
+    from .recipes.acceleration import enabled
+    kernel_mode = "bf16" if args.recipe == "bf16" else (
+        "fused_available" if enabled(net.embedding.weight) else "torch_reference")
+    record(dict(event="start", backend="bf16_matmul_qdq", quantization_kernels=kernel_mode,
+                rank_count=world, device=str(device),
                 torch=str(torch.__version__), parameters=sum(p.numel() for p in net.parameters()),
                 start=start, **signature))
     if start >= end:
@@ -197,12 +238,14 @@ def run():
         for micro in range(accum):
             offset = (step - 1) * batch + (micro * world + rank) * args.micro_batch
             x, y = train.batch(offset, args.micro_batch, device)
-            ctx = wrapped.no_sync() if world > 1 and micro + 1 < accum else contextlib.nullcontext()
+            ctx = wrapped.no_sync() if use_ddp and micro + 1 < accum else contextlib.nullcontext()
             with ctx:
                 with torch.autocast(device.type, dtype=torch.bfloat16):
                     loss = token_loss(wrapped(x), y)
                 (loss / accum).backward()
             loss_sum += loss.detach() / accum
+        if world > 1 and not use_ddp:
+            average_gradients_inplace(net, world)
         torch.nn.utils.clip_grad_norm_(net.parameters(), 1., error_if_nonfinite=True)
         optimizer.step()
         if args.recipe in {"tetrajet_v2", "awr", "sar_awr"}:

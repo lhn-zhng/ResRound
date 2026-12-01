@@ -10,10 +10,16 @@ H200 运行前向和两个反向的数值仿真，以 BF16 GEMM 计算解码后�
 
 记录 `uname -m`、`ldd --version`、`nvidia-smi -L`、`nvidia-smi`、`nvidia-smi topo -m`、共享路径的 `df -h` 以及调度器提供的一条多机作业样例。随包环境面向 Linux x86_64、glibc ≥ 2.28、PyTorch 2.8.0/cu128。由现场集群提供兼容 CUDA 12.8 的驱动。原服务器使用相同主次版本的 Torch/CUDA。若公司镜像已带兼容的 PyTorch，可以先跑小样本。容器内要能看到作业分配到的 GPU 和公司提供的跨机通信设备。集群若是 ARM，应依目标架构重建 wheelhouse。
 
+旧环境已经安装的集群可以沿用同一份 Linux Python 和 wheelhouse，更新代码压缩包、交接文档、提交号及校验清单；没有系统编译器的节点另取编译器包。在新目录解包代码后，让所有计算节点使用同一提交。
+
 把交付文件放到所有节点可读的共享目录。在交付目录校验 SHA、解包并安装。以下变量均为示例，由现场 AI 替换路径。大量文件解包建议预留至少 20 GiB，另为数据和 checkpoint 留空间。
 
 ```bash
-sha256sum -c SHA256SUMS
+if test -f resround-h200-compiler.tar.xz; then
+  sha256sum -c SHA256SUMS
+else
+  sed '/  resround-h200-compiler.tar.xz$/d' SHA256SUMS | sha256sum -c -
+fi
 tar -xf resround-h200-code.tar.gz
 tar -xf resround-h200-runtime.tar
 tar -xzf runtime/linux-python311.tar.gz -C runtime
@@ -22,8 +28,14 @@ export PYTHON="$(cd ../runtime/python/bin && pwd)/python3.11"
 bash h200/env/install.sh ../runtime/wheelhouse ../runtime/venv
 . ../runtime/venv/bin/activate
 export PYTHON="$(cd ../runtime/venv/bin && pwd)/python"
+# 若计算镜像缺少 gcc/clang，先按下方环境说明设置随包 Zig。
+export H200_ACCEL=1
 "$PYTHON" -m h200.preflight
 ```
+
+如果只想先在一张卡上复测性能，可运行 `H200_ACCEL=1 python -m h200.diagnostics.time_microbatch --model 7b --recipe shared_residual --micro-batch 4`，得到完整单微批前反向的预热和稳定耗时。
+
+正式作业在每个节点设置 `H200_ACCEL=1`。检查预检 JSON 中的 `quantization_kernels` 为 `triton`。首次运行会为当前 GPU 和张量形状生成本地内核，测速时单独记录首次编译开销。初次编译需要宿主 C 编译器；没有 GCC/Clang 的镜像可解包随附的 `resround-h200-compiler.tar.xz`，按[离线编译器配置](env/README.md)设置 `CC` 后重跑预检。默认 `auto` 在检测到不兼容设备或不可用工具链时会提示并使用参考后端。`H200_ACCEL=0` 可强制使用 PyTorch 参考实现进行数值对照。逐位核查时，两边都加 `--deterministic`，用同一随机种子、微批和同步方式，并在恢复时保留该选项。常规 CUDA 注意力反向的归约顺序会影响舍入，即使重跑原实现也会造成梯度差异。
 
 节点只有容器时，将交付盘挂载到容器，在该容器内执行同一流程。单独从 GitHub 克隆分支的机器可按 [环境说明](env/README.md) 在联网外侧准备相同 wheel。训练的正常入口使用本地文件，不需要 Hub 登录、git 拉取或在线指标服务。
 
@@ -59,10 +71,10 @@ export RUNS=/shared/resround/7b
 "$PYTHON" -m torch.distributed.run --nnodes=4 --nproc-per-node=8 \
   --node-rank="${NODE_RANK:-$SLURM_NODEID}" --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" -m h200.preflight
 bash h200/launch.sh --model 7b --recipe shared_residual --data "$DATA" \
-  --global-batch 512 --micro-batch 1 --steps 4000 --stop-after 5 --out "$RUNS/pair"
+  --global-batch 512 --micro-batch 4 --grad-sync inplace --steps 4000 --stop-after 5 --out "$RUNS/pair"
 ```
 
-32 卡、全局 batch 512、每卡微批 1 时，每步需累积 16 个微批。7B 的序列长度为 2048，每步共 1,048,576 tokens。示例 4000 步和初始 5 步短测沿用旧计划的量级，正式 token 总数由公司实测预算决定。每个 rank 保留完整权重与梯度，多卡时按 rank 分片保存 AdamW 状态，默认按层重计算。先记录峰值显存、稳定的整步 tokens/s、节点通信与一次 checkpoint 写盘耗时。7B 每个完整保存点仅 FP32 参数和两份 Adam 状态就约 75 GiB，按保存次数预留空间。比如每 200 步保存、共 4000 步，单方法约需 1.5 TiB 以上；TetraJet 追踪窗口还会增加状态量。用 `--save-every` 配合配额设置。同一保存点恢复使用相同 world size。H200 实机验收完成后方可引用该机的数字。
+32 卡、全局 batch 512 时，建议先测每卡微批 4，每步累积 4 次；峰值显存紧张时可用 2 或 1，并使所有比较组保持一致。示例的 `--grad-sync inplace` 在累积后逐参数归约，节省一份 DDP 梯度桶。集群显存充足时，可另开短作业与默认 `--grad-sync ddp` 比较跨节点通信耗时。恢复训练时沿用原同步方式和微批。7B 的序列长度为 2048，每步共 1,048,576 tokens。示例 4000 步和初始 5 步短测沿用旧计划的量级，正式 token 总数由公司实测预算决定。每个 rank 保留完整权重与梯度，多卡时按 rank 分片保存 AdamW 状态，默认按层重计算。先记录峰值显存、稳定的整步 tokens/s、节点通信与一次 checkpoint 写盘耗时。7B 每个完整保存点仅 FP32 参数和两份 Adam 状态就约 75 GiB，按保存次数预留空间。比如每 200 步保存、共 4000 步，单方法约需 1.5 TiB 以上；TetraJet 追踪窗口还会增加状态量。用 `--save-every` 配合配额设置。同一保存点恢复使用相同 world size。H200 实机验收完成后方可引用该机的数字。
 
 ## 4. 配方和正式对比
 

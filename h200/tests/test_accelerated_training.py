@@ -1,0 +1,50 @@
+"""Compare optimizer updates, validation and successive rounding streams on CUDA."""
+import os
+import unittest
+from unittest.mock import patch
+
+import torch
+from h200.model import CONFIGS, LanguageModel
+from h200.recipes.core import set_rounding_counter
+from h200.train import token_loss
+
+
+@unittest.skipUnless(torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 9,
+                     "requires a Hopper or newer CUDA GPU")
+class AcceleratedTrainingTests(unittest.TestCase):
+    def _trajectory(self, mode, recipe):
+        cfg = CONFIGS["smoke"]
+        with patch.dict(os.environ, H200_ACCEL=mode):
+            torch.manual_seed(1234)
+            set_rounding_counter(0)
+            with torch.device("cuda"):
+                net = LanguageModel(cfg, recipe, recompute=True)
+                tokens = torch.randint(cfg.vocab, (1, cfg.context + 1))
+            optimizer = torch.optim.AdamW(net.parameters(), foreach=False)
+            losses = []
+            for _ in range(2):
+                optimizer.zero_grad(set_to_none=True)
+                with torch.autocast("cuda", torch.bfloat16):
+                    loss = token_loss(net(tokens[:, :-1]), tokens[:, 1:])
+                loss.backward()
+                optimizer.step()
+                losses.append(loss.detach().cpu())
+            net.eval()
+            with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
+                losses.append(token_loss(net(tokens[:, :-1]), tokens[:, 1:]).cpu())
+            return (torch.stack(losses), torch.cuda.get_rng_state(), torch.get_rng_state(),
+                    {name: value.cpu() for name, value in net.state_dict().items()})
+
+    def test_matched_trajectories(self):
+        try:
+            for recipe in ("shared_residual", "strong_no_residual", "nvfp4"):
+                with self.subTest(recipe=recipe):
+                    eager = self._trajectory("0", recipe)
+                    fused = self._trajectory("1", recipe)
+                    for left, right in zip(eager[:3], fused[:3]):
+                        torch.testing.assert_close(left, right, rtol=0, atol=0)
+                    for name, tensor in eager[3].items():
+                        torch.testing.assert_close(tensor, fused[3][name], rtol=0, atol=0,
+                                                   msg=lambda error: f"{recipe} {name}: {error}")
+        finally:
+            set_rounding_counter(0)

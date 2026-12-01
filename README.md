@@ -1,6 +1,6 @@
 # ResRound
 
-This branch includes a runnable Hopper training backend, comparison recipes and multi-node launch scripts. Start with the [H200 offline handoff](h200/HANDOFF.zh-CN.md), [public training data](h200/DATA.zh-CN.md), and [validation results](h200/VALIDATION.zh-CN.md).
+This branch includes a Hopper training backend with fused CUDA quantization, comparison recipes and multi-node launch scripts. Start with the [H200 offline handoff](h200/HANDOFF.zh-CN.md), [public training data](h200/DATA.zh-CN.md), and [validation results](h200/VALIDATION.zh-CN.md).
 
 Reference implementation for **ResRound: Improving Native NVFP4 Training via
 Sparse Activation Residuals and Activation-Aware Weight Rounding**.
