@@ -6,8 +6,9 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .acceleration import enabled
 from .core import linear, quantize, split_sar, te_backward
-from .tetrajet import TetraLinear, baseline_recompute
+from .tetrajet import TetraLinear, after_tetra_steps, baseline_recompute
 
 
 @contextmanager
@@ -32,17 +33,32 @@ def _round_weight(weight, activation, activation_payload=None):
     with _full_precision(weight.device):
         stride = math.ceil(activation.size(0) / 1024)
         sample = slice(0, min(activation.size(0), 1024 * stride), stride)
-        x = activation[sample].float()
-        if activation_payload is not None:
+        accelerate = (weight.dtype == torch.bfloat16 and weight.is_contiguous()
+                      and nearest.codes.is_contiguous() and nearest.scale.is_contiguous()
+                      and not (torch.is_grad_enabled() and (weight.requires_grad or activation.requires_grad
+                               or (activation_payload is not None and activation_payload.scale.requires_grad)))
+                      and enabled(weight))
+        if accelerate:
+            from .awr_cuda import decode_sample, refine_weight
+        if activation_payload is None:
+            x = activation[sample].float()
+        elif (accelerate and activation_payload.codes.stride(1) == 1
+              and activation_payload.scale.stride(1) == 1):
+            with torch.cuda.device(weight.device):
+                x = decode_sample(activation_payload.codes[sample], activation_payload.scale[sample])
+        else:
             code = activation_payload.codes[sample]
-            levels = x.new_tensor((0., .5, 1., 1.5, 2., 3., 4., 6.))
+            levels = activation.new_tensor((0., .5, 1., 1.5, 2., 3., 4., 6.), dtype=torch.float32)
             scale = activation_payload.scale[sample].expand(-1, -1, 16).flatten(1)
-            x = levels[code.abs().long()] * code.sign() * scale[:, :x.size(1)]
+            x = levels[code.abs().long()] * code.sign() * scale[:, :weight.size(1)]
         blocks = x.size(1) // 128
         xg = x.reshape(-1, blocks, 128)
         gram = torch.einsum("sbi,sbj->bij", xg, xg)
         gram = (gram + torch.diag_embed(gram.diagonal(dim1=-2, dim2=-1))) * .5
         diagonal = gram.diagonal(dim1=-2, dim2=-1)
+        if accelerate:
+            with torch.cuda.device(weight.device):
+                return refine_weight(weight, nearest, x, gram, diagonal)
         levels = weight.new_tensor((0., .5, 1., 1.5, 2., 3., 4., 6.), dtype=torch.float32)
         rounded = torch.empty_like(weight)
         for start in range(0, weight.size(0), 128):
@@ -83,9 +99,10 @@ class _AwrFunction(torch.autograd.Function):
         flat = x.reshape(-1, x.shape[-1]).bfloat16()
         w = weight.bfloat16()
         dense, protected = split_sar(flat) if module.recipe == "sar_awr" else (flat, None)
-        payload = quantize(dense)
+        refresh = module.cache is None or module.version != weight._version
+        payload = quantize(dense, metadata=refresh)
         dense_q = payload.value
-        if module.cache is None or module.version != weight._version:
+        if refresh:
             module.cache = _round_weight(w, dense_q, payload)
             module.version = weight._version
         out = dense_q @ module.cache.T
@@ -127,8 +144,11 @@ def make_linear(in_features, out_features, bias, recipe, role):
 
 
 def after_optimizer_step(model, optimizer, step):
+    tetra_layers = []
     for module in model.modules():
         if isinstance(module, TetraLinear):
-            module.after_step(step)
+            tetra_layers.append(module)
         elif isinstance(module, ComparisonLinear):
             module.cache = None
+    if tetra_layers:
+        after_tetra_steps(tetra_layers, step)

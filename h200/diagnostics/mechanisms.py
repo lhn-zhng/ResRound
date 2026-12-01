@@ -1,27 +1,34 @@
 """Common-NVFP4 numerical adaptations, deliberately not optimized timing replicas."""
 import math
-import time
+from functools import lru_cache
 import torch
 import torch.nn.functional as F
 
 
+@lru_cache(maxsize=16)
+def _normal_threshold(rho):
+    return math.sqrt(2) * torch.erfinv(torch.tensor(1-rho, dtype=torch.float64, device="cpu")).item()
+
+
 def normal_mask(x, rho=0.003):
     xf = x.float()
-    z = math.sqrt(2)*torch.erfinv(torch.tensor(1-rho,dtype=torch.float64)).item()
+    z = _normal_threshold(rho)
     return (xf-xf.mean()).abs() >= xf.std(unbiased=False)*z
 
 
-def occ_split(x, target_nnz):
+def occ_split(x, target_nnz, *, bounds=True):
     """Symmetric empirical tail probabilities; report BF16 boundary ties explicitly."""
     flat = x.float().flatten()
     if target_nnz == 0:
-        return x.clone(), torch.zeros_like(x,dtype=torch.float32), {'low':float(flat.min()),'high':float(flat.max())}
+        limits = {'low':float(flat.min()),'high':float(flat.max())} if bounds else {}
+        return x.clone(), torch.zeros_like(x,dtype=torch.float32), limits
     tail = max(1, min(flat.numel()//2-1, int(round(target_nnz/2))))
     low = flat.kthvalue(tail+1).values
     high = flat.kthvalue(flat.numel()-tail).values
     dense = x.clamp(min=low.to(x.dtype), max=high.to(x.dtype))
     residual = x.float()-dense.float()
-    return dense, residual, {'low':float(low),'high':float(high),'tail_target':tail}
+    limits = {'low':float(low),'high':float(high),'tail_target':tail} if bounds else {}
+    return dense, residual, limits
 
 
 def hcp_score(x, w, xq, wq):
@@ -48,60 +55,90 @@ def hcp_correction(x, w, xq, wq, idx, variant='full'):
     raise ValueError(variant)
 
 
-def sparse_mm(residual, w):
+def _sparse_product(residual, w, weight_t):
     idx = residual.nonzero(as_tuple=False).T
-    if not idx.shape[1]:
-        return torch.zeros(residual.shape[0],w.shape[0],device=w.device,dtype=torch.float32)
-    values=residual[idx[0],idx[1]].float()
-    sparse=torch.sparse_coo_tensor(idx,values,residual.shape,device=w.device).coalesce()
-    return torch.sparse.mm(sparse,w.float().T.contiguous())
+    nnz = idx.shape[1]
+    if not nnz:
+        return torch.zeros(residual.shape[0], w.shape[0], device=w.device, dtype=torch.float32), nnz
+    values = residual[idx[0],idx[1]].float()
+    # nonzero returns unique indices in row-major lexicographic order.
+    sparse = torch.sparse_coo_tensor(idx, values, residual.shape, device=w.device, is_coalesced=True)
+    result = torch.sparse.mm(sparse, w.float().T.contiguous() if weight_t is None else weight_t)
+    return result, nnz
+
+
+def sparse_mm(residual, w):
+    return _sparse_product(residual, w, None)[0]
 
 
 class QuantizedLinear:
-    def __init__(self,w):
+    """NVFP4 diagnostic projection, with optional caches for immutable frozen weights."""
+
+    def __init__(self, w, *, fixed_weights=False):
         from ..recipes.core import quantize
         self.quantize = quantize
         self.w = w.contiguous()
-        self.wq = quantize(w, tile=16).value.float()
+        weight_bf16 = quantize(w, tile=16, metadata=False).value
+        # The default API exposes the historical FP32 payload; the fixed-weight
+        # suite reuses the source BF16 codes for GEMM and widens selected slices.
+        self.wq = weight_bf16 if fixed_weights else weight_bf16.float()
+        self._weight_bf16 = weight_bf16 if fixed_weights else None
+        self._weight_error = None
+        self._sparse_weight_t = None
         self.cached_ranking = None
 
     def quant(self, x):
-        return self.quantize(x).value
+        return self.quantize(x, metadata=False).value
 
     def gemm(self, qx):
-        return F.linear(qx.bfloat16(), self.wq.bfloat16()).float()
+        weight = self._weight_bf16 if self._weight_bf16 is not None else self.wq.bfloat16()
+        return F.linear(qx.bfloat16(), weight).float()
+
+    def _rank(self, x, xq):
+        if self._weight_bf16 is None:
+            return torch.argsort(hcp_score(x, self.w, xq, self.wq), descending=True)
+        if self._weight_error is None:
+            self._weight_error = (self.w.float() - self.wq).abs().mean(0)
+        score = (x.float() - xq.float()).abs().mean(0) + self._weight_error
+        return torch.argsort(score, descending=True)
 
     def calibrate(self, x):
-        xq = self.quant(x).float()
-        self.cached_ranking = torch.argsort(hcp_score(x, self.w, xq, self.wq), descending=True)
+        self.cached_ranking = self._rank(x, self.quant(x))
 
-    def run(self,x,method,*,rho=0.003,cost_factor=1.0,collect=False):
+    def run(self,x,method,*,rho=0.003,cost_factor=1.0,collect=False,metadata=True):
+        """Return the output and its accounting; metadata=False returns an empty dictionary."""
         m,k=x.shape; n=self.w.shape[0]
         meta={'method':method,'shape':[m,k,n],'selection_policy':'none',
               'bf16_equivalent_patch_value_bytes':0,'index_bytes':0,'correction_flops':0,
-              'weight_quantization_reused':True}
+              'weight_quantization_reused':True} if metadata else {}
         if method=='bf16':
             return F.linear(x,self.w),meta
         if method=='te':
             return self.gemm(self.quant(x)),meta
         mask=normal_mask(x,rho)
-        sar_nnz=int(mask.sum())
-        meta.update(sar_target_nnz=sar_nnz,sar_target_density=sar_nnz/x.numel())
+        sar_nnz = int(mask.sum()) if metadata or method != 'sar' else None
+        if metadata:
+            meta.update(sar_target_nnz=sar_nnz,sar_target_density=sar_nnz/x.numel())
         if method in ('sar','occ','occ_same_mask_removal'):
             if method=='sar':
                 dense=x.masked_fill(mask,0)
                 residual=x.float().masked_fill(~mask,0)
                 meta['selection_policy']='mean_centered_normal_reference'
             else:
-                dense,residual,bounds=occ_split(x,sar_nnz)
+                dense,residual,bounds=occ_split(x,sar_nnz,bounds=metadata)
                 meta.update(bounds)
                 meta['selection_policy']='symmetric_empirical_quantile_tails'
                 if method=='occ_same_mask_removal':
                     selected=residual.ne(0)
                     dense=x.masked_fill(selected,0)
                     residual=x.float().masked_fill(~selected,0)
-            nnz=int(residual.count_nonzero())
-            out=self.gemm(self.quant(dense))+sparse_mm(residual,self.w)
+            if self._weight_bf16 is not None and self._sparse_weight_t is None:
+                self._sparse_weight_t = self.w.float().T.contiguous()
+            base = self.gemm(self.quant(dense))
+            correction, nnz = _sparse_product(residual, self.w, self._sparse_weight_t)
+            out = base + correction
+            if not metadata:
+                return out, {}
             meta.update(nnz=nnz,density=nnz/x.numel(),
                         density_difference_from_sar=(nnz-sar_nnz)/x.numel(),
                         bf16_equivalent_patch_value_bytes=nnz*2,index_bytes=nnz*16,
@@ -112,18 +149,20 @@ class QuantizedLinear:
             return out,meta
         if not method.startswith('hcp_'):
             raise ValueError(method)
-        qx=self.quant(x); xq=qx.float()
+        qx=self.quant(x)
         variant=('alg1_linear' if 'alg1' in method else 'o2_plus' if 'o2_plus' in method else 'o2_minus' if 'o2' in method else 'full')
         terms=1 if variant.startswith('o2_') else 2
         channels=min(k,max(0,int(round(sar_nnz/(m*terms)*cost_factor))))
         if method.endswith('_dynamic'):
-            ranking=torch.argsort(hcp_score(x,self.w,xq,self.wq),descending=True)
+            ranking=self._rank(x,qx)
             policy='current_input_residual_l1'
         else:
             assert self.cached_ranking is not None,'Missing disjoint calibration'
             ranking=self.cached_ranking;policy='disjoint_document_cached_residual_l1'
         idx=ranking[:channels]
-        out=self.gemm(qx)+hcp_correction(x,self.w,xq,self.wq,idx,variant)
+        out=self.gemm(qx)+hcp_correction(x,self.w,qx,self.wq,idx,variant)
+        if not metadata:
+            return out, {}
         meta.update(selection_policy=policy,channels=channels,
                     activation_patch_density=channels/k,
                     weight_patch_density=channels/k,
@@ -152,13 +191,14 @@ def rope(q,k,base=10000):
     return q*cos+rotate(q)*sin,k*cos+rotate(k)*sin
 
 
-def block_forward(x,weights,linear=None,*,capture=False,protect_v=False):
+def block_forward(x,weights,linear=None,*,capture=False,protect_v=False,capture_device="cpu",bf16_fc2=False):
+    """Optionally return captured projection inputs and a BF16-FC2 counterfactual in the result dictionary."""
     b,s,h=x.shape
     heads=h//128
     captures={}
     def apply(name,value):
         flat=value.reshape(-1,value.shape[-1]).contiguous()
-        if capture:captures[name]=flat.detach().cpu()
+        if capture:captures[name]=flat.detach().to(capture_device)
         out=(F.linear(flat,weights[name]) if linear is None else linear(name,flat))
         return out.to(torch.bfloat16).reshape(b,s,-1)
     norm=rmsnorm(x,weights['norm1'])
@@ -178,6 +218,10 @@ def block_forward(x,weights,linear=None,*,capture=False,protect_v=False):
     # Megatron's nonfused SwiGLU: activation and multiplication in BF16.
     mlp=F.silu(gate)*up
     out=hidden+apply('fc2',mlp)
+    if bf16_fc2:
+        # The BF16-FC2 control has the same input and residual as the TE arm.
+        flat = mlp.reshape(-1, mlp.shape[-1]).contiguous()
+        captures["bf16_fc2_output"] = hidden + F.linear(flat, weights["fc2"].contiguous()).bfloat16().reshape(b,s,-1)
     return out,captures
 
 
@@ -191,7 +235,10 @@ def layer_weights(state,layer,device):
             for name,key in names.items()}
 
 
-def error_stats(out,reference):
-    delta=out.float()-reference.float()
-    return {'relative_l2':float(delta.norm()/reference.float().norm().clamp_min(1e-20)),
-            'mse':float(delta.square().mean()),'max_abs':float(delta.abs().max())}
+def error_stats(out, reference, *, reference_norm=None):
+    reference = reference.float()
+    delta = out.float() - reference
+    norm = reference.norm().clamp_min(1e-20) if reference_norm is None else reference_norm
+    relative_l2, mse, max_abs = torch.stack((delta.norm() / norm, delta.square().mean(),
+                                             delta.abs().max())).tolist()
+    return {'relative_l2': relative_l2, 'mse': mse, 'max_abs': max_abs}

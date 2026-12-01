@@ -18,7 +18,7 @@ def _neighbor(code, index: tl.constexpr):
 def _pair_fit(W, CODES, SCALE, PRIMARY_GLOBAL, WIDE_GLOBAL, MAIN, TAIL, EFFECTIVE,
               N, K: tl.constexpr, W_ROW: tl.constexpr, W_COL: tl.constexpr,
               C_ROW: tl.constexpr, C_COL: tl.constexpr, S_ROW: tl.constexpr,
-              S_COL: tl.constexpr, GROUPS: tl.constexpr):
+              S_COL: tl.constexpr, GROUPS: tl.constexpr, PACKED: tl.constexpr):
     # Each group owns 32 main weights and all 16 coefficients of its tail scale.
     group = tl.program_id(0).to(tl.int64) * GROUPS + tl.arange(0, GROUPS)
     pair = group[:, None] * 16 + tl.arange(0, 16)[None, :]
@@ -66,24 +66,30 @@ def _pair_fit(W, CODES, SCALE, PRIMARY_GLOBAL, WIDE_GLOBAL, MAIN, TAIL, EFFECTIV
     magnitude = _level(_codes(tl.abs(normalized))) * tail_scale[:, None]
     tail = tl.where((normalized < 0.) & (magnitude != 0.), -magnitude, magnitude).to(tl.bfloat16)
     half_tail = .5 * tail.to(tl.float32)
-    tl.store(MAIN + 2 * pair, main_left, mask=valid)
-    tl.store(MAIN + 2 * pair + 1, main_right, mask=valid)
-    tl.store(TAIL + pair, tail, mask=valid)
+    if PACKED:
+        start = row * (K + K // 2)
+        tl.store(MAIN + start + col, main_left, mask=valid)
+        tl.store(MAIN + start + col + 1, main_right, mask=valid)
+        tl.store(MAIN + start + K + col // 2, tail, mask=valid)
+    else:
+        tl.store(MAIN + 2 * pair, main_left, mask=valid)
+        tl.store(MAIN + 2 * pair + 1, main_right, mask=valid)
+        tl.store(TAIL + pair, tail, mask=valid)
     tl.store(EFFECTIVE + 2 * pair, main_left + half_tail, mask=valid)
     tl.store(EFFECTIVE + 2 * pair + 1, main_right + half_tail, mask=valid)
 
 
-def fit_pairs(weights, primary):
+def fit_pairs(weights, primary, *, packed=False, peak=None):
     rows, cols = weights.shape
-    main = torch.empty((rows, cols), device=weights.device, dtype=torch.bfloat16)
-    tail = torch.empty((rows, cols // 2), device=weights.device, dtype=torch.bfloat16)
-    effective = torch.empty_like(main)
-    wide_global = weights.abs().amax().float() * (1. / 2688.)
+    main = torch.empty((rows, cols + cols // 2 if packed else cols), device=weights.device, dtype=torch.bfloat16)
+    tail = main if packed else torch.empty((rows, cols // 2), device=weights.device, dtype=torch.bfloat16)
+    effective = torch.empty((rows, cols), device=weights.device, dtype=torch.bfloat16)
+    wide_global = (weights.abs().amax().float() if peak is None else peak) * (1. / 2688.)
     groups = 16
     grid = (triton.cdiv(rows * (cols // 32), groups),)
     with torch.cuda.device(weights.device):
         _pair_fit[grid](weights, primary.codes, primary.scale, primary.global_scale, wide_global,
                         main, tail, effective, rows, cols, *weights.stride(), *primary.codes.stride(),
-                        primary.scale.stride(0), primary.scale.stride(1), groups,
+                        primary.scale.stride(0), primary.scale.stride(1), groups, packed,
                         enable_fp_fusion=False)
-    return main, tail, effective
+    return (main, effective) if packed else (main, tail, effective)

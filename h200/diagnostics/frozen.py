@@ -27,20 +27,24 @@ def main():
         result = torch.load(args.sample, map_location=device, weights_only=True)
         x, calib, w = result["x"], result["calibration"], result["weights"]
     ref, _ = block_forward(x, w)
-    _, acts = block_forward(calib, w, capture=True)
-    modules = {k: QuantizedLinear(w[k]) for k in acts}
+    ref = ref.float()
+    ref_norm = ref.norm().clamp_min(1e-20)
+    _, acts = block_forward(calib, w, capture=True, capture_device=device)
+    modules = {k: QuantizedLinear(w[k], fixed_weights=True) for k in acts}
     for name, module in modules.items():
-        module.calibrate(acts[name].to(device))
-    for method in ("te", "sar", "occ", "hcp_full_cached", "hcp_full_dynamic", "chon_style", "bf16_fc2"):
+        module.calibrate(acts[name])
+    del acts
+    for method in ("te", "sar", "occ", "hcp_full_cached", "hcp_full_dynamic", "chon_style"):
         def apply(name, value):
             arm = method
             if method == "chon_style":
                 arm = "hcp_full_cached"
-            if method == "bf16_fc2":
-                arm = "bf16" if name == "fc2" else "te"
-            return modules[name].run(value, arm)[0]
-        out, _ = block_forward(x, w, apply, protect_v=method=="chon_style")
-        print(json.dumps({"method": method, **error_stats(out, ref)}))
+            return modules[name].run(value, arm, metadata=False)[0]
+        out, extras = block_forward(x, w, apply, protect_v=method=="chon_style", bf16_fc2=method=="te")
+        if method == "te":
+            fc2_stats = error_stats(extras["bf16_fc2_output"], ref, reference_norm=ref_norm)
+        print(json.dumps({"method": method, **error_stats(out, ref, reference_norm=ref_norm)}))
+    print(json.dumps({"method": "bf16_fc2", **fc2_stats}))
 
 if __name__ == "__main__":
     main()

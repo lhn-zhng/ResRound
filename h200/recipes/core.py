@@ -51,13 +51,23 @@ def _fp8(v):
 @dataclass
 class Quantized:
     value: torch.Tensor
-    codes: torch.Tensor
-    scale: torch.Tensor          # [rows, ceil(cols / 16), 1] in decoded units
+    codes: torch.Tensor | None
+    scale: torch.Tensor | None          # [rows, ceil(cols / 16), 1] in decoded units
     global_scale: torch.Tensor
 
 
+def _absolute_max(x):
+    from .acceleration import enabled
+    if (x.is_cuda and x.numel() >= 16384 and x.dtype in (torch.bfloat16, torch.float32)
+            and not (torch.is_grad_enabled() and x.requires_grad)
+            and (x.is_contiguous() or x.T.is_contiguous()) and enabled(x)):
+        from .forward_cuda import absmax
+        return absmax(x)
+    return x.abs().amax().float()
+
+
 def quantize(x, *, tile=1, radius=0, protect_zero=False, global_scale=None,
-             stochastic=False, four_six=False, amax=None):
+             stochastic=False, four_six=False, amax=None, metadata=True):
     """Row-16 (or weight tile 16x16) NVFP4 with optional scale search."""
     if x.ndim != 2 or tile not in (1, 16) or (radius and tile != 1):
         raise ValueError("Expected a matrix with 1x16 or 16x16 scale blocks")
@@ -67,12 +77,11 @@ def quantize(x, *, tile=1, radius=0, protect_zero=False, global_scale=None,
     inherited = global_scale is not None
     if global_scale is None:
         divisor = 6 * (256 if four_six else 448)
-        amax = x.abs().amax().float() if amax is None else amax.float()
+        amax = _absolute_max(x) if amax is None else amax.float()
         # Use a correctly rounded FP32 divide also on CUDA, where division by a
         # Python scalar can lower to multiplication by a rounded reciprocal.
         global_scale = (amax.double() / divisor).float()
     # A zero global scale is meaningful. Only guard division by zero.
-    safe_global = global_scale.clamp_min(1e-35)
     # Triton constant-folds /2688 in the fitter to a multiply; the baseline
     # producer forms the true divide. One ULP matters at E2M1 midpoints.
     refit_global = amax * (1./2688.) if radius and amax is not None else global_scale
@@ -89,12 +98,13 @@ def quantize(x, *, tile=1, radius=0, protect_zero=False, global_scale=None,
             and enabled(x)):
         from .cuda_quantize import quantize_blocks
         value, codes, scales = quantize_blocks(
-            x, global_scale, refit_global, tile, radius, protect_zero, inherited, four_six, stochastic)
+            x, global_scale, refit_global, tile, radius, protect_zero, inherited, four_six, stochastic, metadata)
         return Quantized(value, codes, scales, global_scale)
+    safe_global = global_scale.clamp_min(1e-35)
     width = math.ceil(cols / 16) * 16
     data = torch.empty_like(x, dtype=torch.bfloat16)
-    code_store = torch.empty_like(x, dtype=torch.int8)
-    scale_store = x.new_empty((rows, width // 16, 1), dtype=torch.float32)
+    code_store = torch.empty_like(x, dtype=torch.int8) if metadata else None
+    scale_store = x.new_empty((rows, width // 16, 1), dtype=torch.float32) if metadata else None
     # Bound FP32 search temporaries for 7B projections. Keep one candidate live.
     step = max(16, (2**20 // width // 16) * 16)
     for start in range(0, rows, step):
@@ -131,8 +141,9 @@ def quantize(x, *, tile=1, radius=0, protect_zero=False, global_scale=None,
                 best = torch.minimum(best, err)
         dest = slice(start, start+n)
         data[dest] = (_decode(code) * scale).reshape(-1, width)[:n, :cols]
-        code_store[dest] = code.reshape(-1, width)[:n, :cols]
-        scale_store[dest] = scale[:n]
+        if metadata:
+            code_store[dest] = code.reshape(-1, width)[:n, :cols]
+            scale_store[dest] = scale[:n]
     return Quantized(data, code_store, scale_store, global_scale)
 
 
@@ -141,7 +152,13 @@ def split_sar(x, rho=.003):
     if rho == 0:
         return x, torch.zeros_like(x)
     std, mean = torch.std_mean(flat, unbiased=False)
-    mask = ((flat-mean).abs() >= std * NormalDist().inv_cdf(1-rho/2)) & (std > 0)
+    z = NormalDist().inv_cdf(1-rho/2)
+    from .acceleration import enabled
+    if (x.is_cuda and x.is_contiguous() and x.numel() and x.dtype in (torch.bfloat16, torch.float32)
+            and not (torch.is_grad_enabled() and x.requires_grad) and enabled(x)):
+        from .forward_cuda import split_outliers
+        return split_outliers(x, std, mean, z)
+    mask = ((flat-mean).abs() >= std * z) & (std > 0)
     return torch.where(mask, 0., x), torch.where(mask, x, 0.)
 
 
@@ -223,6 +240,33 @@ def _rotate(x, signs):
         return (signed.float() @ ht.float()).reshape_as(padded)
 
 
+def _signed_rotation(signs):
+    # Multiplication by +/-1 is exact in BF16. Fold the signs into the small
+    # basis once per projection instead of streaming every large operand twice.
+    ht = _hadamard_transpose(signs.numel(), signs.device)
+    return ht * signs.to(torch.bfloat16)[:, None]
+
+
+def _apply_rotation(x, matrix, output_dtype=torch.float32):
+    size = matrix.shape[0]
+    if x.is_cuda and x.ndim == 2 and x.stride(0) == 1:
+        from .acceleration import enabled
+        if enabled(x):
+            from .rotation_cuda import supported, rotate
+            if supported(x, size):
+                return rotate(x, matrix, output_dtype)
+    pad = (-x.shape[-1]) % size
+    if pad:
+        x = F.pad(x, (0, pad))
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        blocks = x.reshape(-1, size).bfloat16()
+        if x.is_cuda:
+            rotated = torch.mm(blocks, matrix, out_dtype=output_dtype)
+        else:
+            rotated = torch.mm(blocks.float(), matrix.float()).to(output_dtype)
+    return rotated.reshape(x.shape)
+
+
 def _key(*parts):
     data = "/".join(map(str, parts)).encode()
     return int.from_bytes(hashlib.blake2b(data, digest_size=8).digest(),"little") & ((1<<63)-1)
@@ -295,9 +339,20 @@ def _eden(x, seed):
     return out
 
 
-def _qii_product(a,b,signs,seeda,seedb):
-    ar = _eden(_rotate(a,signs),seeda)
-    br = _eden(_rotate(b,signs),seedb)
+def _rotated_eden(x, matrix, seed):
+    from .rotation_cuda import supported, rotate
+    if supported(x, matrix.shape[0]):
+        return rotate(x, matrix, eden_seed=seed)
+    return _eden(_apply_rotation(x, matrix), seed)
+
+
+def _qii_product(a, b, signs, seeda, seedb, matrix=None):
+    if matrix is None:
+        ar = _eden(_rotate(a, signs), seeda)
+        br = _eden(_rotate(b, signs), seedb)
+    else:
+        ar = _rotated_eden(a, matrix, seeda)
+        br = _rotated_eden(b, matrix, seedb)
     return ar @ br.T
 
 
@@ -316,15 +371,31 @@ def _next_quartet_seed():
     return _key(42,10000,int(os.environ.get('RANK',0)),_rounding_counter)
 
 
+@lru_cache(maxsize=32)
+def _te_signs(device):
+    return torch.tensor([1,1,1,-1,1,-1,-1,-1,-1,-1,-1,1,-1,1,-1,-1], device=device)
+
+
+@lru_cache(maxsize=32)
+def _te_rotation(device):
+    return _signed_rotation(_te_signs(device))
+
+
 def te_backward(g, x, w):
     """TE default: two-dimensional weights, rowwise SR dY, RHT16 on wgrad."""
     g = g.reshape(-1, g.shape[-1]).bfloat16()
     x = x.reshape(-1, x.shape[-1]).bfloat16()
     w = w.bfloat16()
-    dx = quantize(g, stochastic=True).value @ quantize(w.T, tile=16).value.T
-    signs = torch.tensor([1,1,1,-1,1,-1,-1,-1,-1,-1,-1,1,-1,1,-1,-1], device=x.device)
-    gt = quantize(_rotate(g.T, signs).bfloat16(), stochastic=True).value
-    xt = quantize(_rotate(x.T, signs).bfloat16()).value
+    dx = quantize(g, stochastic=True, metadata=False).value @ quantize(w.T, tile=16, metadata=False).value.T
+    from .acceleration import enabled
+    if enabled(g):
+        matrix = _te_rotation(g.device)
+        gt = quantize(_apply_rotation(g.T, matrix, torch.bfloat16), stochastic=True, metadata=False).value
+        xt = quantize(_apply_rotation(x.T, matrix, torch.bfloat16), metadata=False).value
+    else:
+        signs = _te_signs(x.device)
+        gt = quantize(_rotate(g.T, signs).bfloat16(), stochastic=True, metadata=False).value
+        xt = quantize(_rotate(x.T, signs).bfloat16(), metadata=False).value
     return dx, gt @ xt.T
 
 
@@ -352,17 +423,26 @@ class _Linear(torch.autograd.Function):
         dense, protected = split_sar(xf) if sar else (xf,None)
         tile, wr, xr = _ABLATION.get(recipe, (1 if strong or quartet else 16,
                                                3 if strong else 0, 1 if strong else 0))
-        qx = quantize(dense, radius=xr, protect_zero=bool(xr))
-        qw = quantize(w, tile=tile, radius=wr)
+        qx = quantize(dense, radius=xr, protect_zero=bool(xr), metadata=False)
+        shared = recipe == "shared_residual"
+        peak = _absolute_max(w) if shared else None
+        qw = quantize(w, tile=tile, radius=wr, amax=peak, metadata=shared)
         effective = qw.value
-        if recipe == 'shared_residual':
-            main, tail, effective = shared_weights(w, qw)
-            pair_mean = (.5*(qx.value[:,::2].float()+qx.value[:,1::2].float()))
-            xtail = quantize(pair_mean, global_scale=qx.global_scale).value
-            # A single widened GEMM avoids rounding each partial dot to BF16.
-            y = torch.cat((qx.value,xtail),1) @ torch.cat((main,tail),1).T
+        if shared:
+            from .acceleration import enabled
+            if xf.size(1) % 32 == 0 and qx.value.is_contiguous() and enabled(w):
+                from .forward_cuda import pack_activation
+                from .pair_fit import fit_pairs
+                wide, effective = fit_pairs(w, qw, packed=True, peak=peak)
+                wide_x = pack_activation(qx.value, qx.global_scale)
+            else:
+                main, tail, effective = shared_weights(w, qw)
+                pair_mean = .5 * (qx.value[:, ::2].float() + qx.value[:, 1::2].float())
+                xtail = quantize(pair_mean, global_scale=qx.global_scale, metadata=False).value
+                wide_x, wide = torch.cat((qx.value, xtail), 1), torch.cat((main, tail), 1)
+            y = wide_x @ wide.T
         elif recipe == 'dense_residual':
-            tail = quantize((w.float()-qw.value.float()).bfloat16()).value
+            tail = quantize((w.float()-qw.value.float()).bfloat16(), metadata=False).value
             effective = (qw.value.float()+tail.float()).bfloat16()
             y = torch.addmm(qx.value @ qw.value.T, qx.value, tail.T)
         else:
@@ -390,8 +470,10 @@ class _Linear(torch.autograd.Function):
             seed = _next_quartet_seed()
             rng = torch.Generator(device='cpu').manual_seed(seed)
             signs = (torch.randint(0,2,(128,),generator=rng)*2-1).to(x.device, non_blocking=True)
-            dx = _qii_product(g,w.T,signs,_key(seed,'g'),_key(seed,'w'))
-            dw = _qii_product(g.T,x.T,signs,_key(seed,'gt'),_key(seed,'xt'))
+            from .acceleration import enabled
+            matrix = _signed_rotation(signs) if enabled(g) else None
+            dx = _qii_product(g, w.T, signs, _key(seed,'g'), _key(seed,'w'), matrix)
+            dw = _qii_product(g.T, x.T, signs, _key(seed,'gt'), _key(seed,'xt'), matrix)
             if aux:
                 protected, master = aux
                 dx = torch.where(protected != 0, g @ master, dx)

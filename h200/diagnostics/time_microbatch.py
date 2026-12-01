@@ -1,4 +1,4 @@
-"""Time a full training forward and backward on one GPU, including activation recomputation."""
+"""Time full-model forward and backward on one GPU, including configured checkpoint replay."""
 import argparse
 import json
 import statistics
@@ -15,33 +15,61 @@ def main():
     parser.add_argument("--model", choices=CONFIGS, default="7b")
     parser.add_argument("--recipe", choices=RECIPES, default="shared_residual")
     parser.add_argument("--micro-batch", type=int, default=4)
-    parser.add_argument("--repeats", type=int, default=3, help="timed microbatches after one warmup")
+    parser.add_argument("--repeats", type=int, default=3, help="timed groups after one warmup group")
+    parser.add_argument("--recompute-layers", type=int, help="checkpoint the first N blocks (default: all)")
+    parser.add_argument("--accumulation", type=int, default=1, help="microbatches in each timed group")
+    parser.add_argument("--tetra-phase", choices=("initial", "mixed"), default="initial",
+                        help="use a seeded frozen channel order to time the post-calibration mixed path")
     args = parser.parse_args()
-    if min(args.micro_batch, args.repeats) < 1:
-        parser.error("micro-batch and repeats must be positive")
+    if min(args.micro_batch, args.repeats, args.accumulation) < 1:
+        parser.error("micro-batch, repeats and accumulation must be positive")
+    if args.tetra_phase == "mixed" and args.recipe != "tetrajet_v2":
+        parser.error("--tetra-phase mixed requires --recipe tetrajet_v2")
 
     torch.manual_seed(1234)
     config = CONFIGS[args.model]
     with torch.device("cuda"):
-        model = LanguageModel(config, args.recipe, recompute=True)
-        tokens = torch.randint(config.vocab, (args.micro_batch, config.context + 1))
-    times = []
+        model = LanguageModel(config, args.recipe, recompute_layers=args.recompute_layers)
+        if args.tetra_phase == "mixed":
+            from ..recipes.tetrajet import TetraLinear
+            for layer in model.modules():
+                if isinstance(layer, TetraLinear):
+                    layer.channel_order.copy_(torch.randperm(layer.in_features))
+                    layer.phase.fill_(2)
+                    layer._ranking_phase = 2
+        tokens = torch.randint(config.vocab, (args.accumulation, args.micro_batch, config.context + 1))
+    times, micro_times = [], []
     for i in range(1 + args.repeats):
         model.zero_grad(set_to_none=True)
+        if args.recipe in ("awr", "sar_awr"):
+            from ..recipes.baselines import after_optimizer_step
+            after_optimizer_step(model, None, i)
+        events = ([torch.cuda.Event(enable_timing=True) for _ in range(args.accumulation + 1)]
+                  if args.accumulation > 1 else [])
         torch.cuda.synchronize()
         start = time.monotonic()
-        with torch.autocast("cuda", torch.bfloat16):
-            loss = token_loss(model(tokens[:, :-1]), tokens[:, 1:])
-        loss.backward()
+        if events:
+            events[0].record()
+        for j, micro in enumerate(tokens, 1):
+            with torch.autocast("cuda", torch.bfloat16):
+                loss = token_loss(model(micro[:, :-1]), micro[:, 1:])
+            (loss if args.accumulation == 1 else loss / args.accumulation).backward()
+            if events:
+                events[j].record()
         torch.cuda.synchronize()
         elapsed = time.monotonic() - start
         if i == 0:
             warmup = elapsed
         else:
             times.append(elapsed)
+            if events:
+                micro_times.append([a.elapsed_time(b) / 1000 for a, b in zip(events, events[1:])])
     print(json.dumps(dict(model=args.model, recipe=args.recipe, gpu=torch.cuda.get_device_name(),
                           micro_batch=args.micro_batch, sequence_length=config.context,
+                          accumulation=args.accumulation, recompute_layers=model.recompute_layers,
+                          tetra_phase=args.tetra_phase if args.recipe == "tetrajet_v2" else None,
                           warmup_s=warmup, samples_s=times, median_s=statistics.median(times),
+                          microbatch_samples_s=micro_times,
                           peak_allocated_GiB=torch.cuda.max_memory_allocated() / 2**30)))
 
 

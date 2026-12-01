@@ -87,9 +87,12 @@ class Block(nn.Module):
         return x + self.dropout(self.fc2(mid))
 
 class LanguageModel(nn.Module):
-    def __init__(self, cfg, recipe, recompute=True):
+    def __init__(self, cfg, recipe, recompute=True, *, recompute_layers=None):
         super().__init__()
+        if recompute_layers is not None and (not recompute or not 0 <= recompute_layers <= cfg.layers):
+            raise ValueError(f"recompute_layers must be between 0 and {cfg.layers} with recompute enabled")
         self.cfg, self.recompute, self.recipe = cfg, recompute, recipe
+        self.recompute_layers = cfg.layers if recompute_layers is None else recompute_layers
         self.embedding = nn.Embedding(cfg.vocab, cfg.width)
         self.position = nn.Embedding(cfg.context, cfg.width) if cfg.gpt2 else None
         self.drop = nn.Dropout(cfg.dropout)
@@ -120,8 +123,8 @@ class LanguageModel(nn.Module):
             angles = torch.cat([angles, angles], dim=-1)[:, None, :]
             rotary = (angles.cos().to(x.dtype), angles.sin().to(x.dtype))
         x = self.drop(x)
-        for block in self.blocks:
-            if self.recompute and self.training:
+        for index, block in enumerate(self.blocks):
+            if self.recompute and self.training and index < self.recompute_layers:
                 if self.recipe in BASELINES:
                     from .recipes.baselines import baseline_recompute
                     x = checkpoint(block, x, rotary, use_reentrant=False,

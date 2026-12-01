@@ -9,6 +9,8 @@ import torch.distributed as dist
 from torch import nn
 from torch.nn import functional as F
 
+from .acceleration import enabled
+
 
 _REPLAY = ContextVar("tetrajet_replay", default=False)
 _LEVELS = (0., .5, 1., 1.5, 2., 3., 4., 6.)
@@ -53,6 +55,9 @@ def _noise(z, seed):
 
 def _qdq(matrix, seed=None, *, detail=False):
     """FP32 outer scale per 128, E4M3 inner scale per 16, E2M1 payload."""
+    if enabled(matrix) and not (torch.is_grad_enabled() and matrix.requires_grad):
+        from .tetra_cuda import quantize
+        return quantize(matrix, seed, detail=detail)
     n = matrix.size(1)
     result, scale_result, code_result = [], [], []
     # A 7B projection can have over 45M elements; bound int64 index temporaries.
@@ -87,6 +92,9 @@ def _qdq(matrix, seed=None, *, detail=False):
 
 
 def _mxfp8(matrix):
+    if enabled(matrix) and not (torch.is_grad_enabled() and matrix.requires_grad):
+        from .tetra_cuda import quantize
+        return quantize(matrix, mx=True)
     n = matrix.size(1)
     groups = _pad_columns(matrix.float(), 32).reshape(matrix.size(0), -1, 32)
     amax = groups.abs().amax(dim=-1, keepdim=True)
@@ -120,12 +128,17 @@ class _TetraFunction(torch.autograd.Function):
     def forward(ctx, x, weight, bias, low, high):
         flat = x.reshape(-1, x.size(-1))
         mixed = high.numel() != 0
-        x4 = _qdq(flat[:, low] if mixed else flat)
-        w4 = _qdq(weight[:, low] if mixed else weight)
+        if enabled(flat) and mixed:
+            from .tetra_cuda import quantize
+            x4, w4 = quantize(flat, order=low), quantize(weight, order=low)
+            x8, w8 = quantize(flat, order=high, mx=True), quantize(weight, order=high, mx=True)
+        else:
+            x4 = _qdq(flat[:, low] if mixed else flat)
+            w4 = _qdq(weight[:, low] if mixed else weight)
+            if mixed:
+                x8, w8 = _mxfp8(flat[:, high]), _mxfp8(weight[:, high])
         out = _mm(x4, w4)
         if mixed:
-            x8 = _mxfp8(flat[:, high])
-            w8 = _mxfp8(weight[:, high])
             out += _mm(x8, w8)
             wq = torch.empty_like(weight, dtype=torch.float32)
             wq[:, low] = w4
@@ -145,12 +158,24 @@ class _TetraFunction(torch.autograd.Function):
         x4, wq, x8, low, high = ctx.saved_tensors
         g = grad.reshape(-1, grad.size(-1))
         sw, sx = ctx.seeds
-        dx = _mm(_qdq(_rotate(g, sx), sx), _qdq(_rotate(wq.T, sx), sx))
-        dw4 = _mm(_qdq(_rotate(g.T, sw), sw), _qdq(_rotate(x4.T, sw), sw))
+        if enabled(g) and not (torch.is_grad_enabled() and g.requires_grad):
+            from .tetra_cuda import quantize
+            # In backward the decoded operands feed a BF16 GEMM directly. Forward's
+            # FP32 payloads stay at full precision for the incoming random rotation.
+            def rotated(v, seed):
+                return quantize(v, seed, rotate=True, dtype=torch.bfloat16)
+            def mx(v):
+                return quantize(v, mx=True, dtype=torch.bfloat16)
+        else:
+            def rotated(v, seed):
+                return _qdq(_rotate(v, seed), seed)
+            mx = _mxfp8
+        dx = _mm(rotated(g, sx), rotated(wq.T, sx))
+        dw4 = _mm(rotated(g.T, sw), rotated(x4.T, sw))
         if high.numel():
             dw = torch.empty_like(wq)
             dw[:, low] = dw4
-            dw[:, high] = _mm(_mxfp8(g.T), _mxfp8(x8.T))
+            dw[:, high] = _mm(mx(g.T), mx(x8.T))
         else:
             dw = dw4
         db = g.float().sum(0) if ctx.bias else None
@@ -202,8 +227,8 @@ class TetraLinear(nn.Linear):
                                     self.bias.to(dtype) if self.bias is not None else None, low, high)
 
     @torch.no_grad()
-    def after_step(self, step):
-        if self._ranking_phase == 1:
+    def after_step(self, step, *, calibration_updated=False):
+        if self._ranking_phase == 1 and not calibration_updated:
             if dist.is_initialized():
                 dist.all_reduce(self.calibration_batch)
             self.calibration_sum.add_(self.calibration_batch)
@@ -221,6 +246,10 @@ class TetraLinear(nn.Linear):
         if tick > self.reset_window + 1 or (tick and self.indices.numel() == 0):
             return
         low, high = self.channel_indices()
+        if enabled(self.weight):
+            from .tetra_cuda import track
+            track(self, low if high.numel() else None, tick)
+            return
         weight = self.weight[:, low] if high.numel() else self.weight
         if tick == 0:
             q, scale, code = _qdq(weight.bfloat16(), detail=True)
@@ -247,3 +276,23 @@ class TetraLinear(nn.Linear):
         self.weight[row, low[col] if high.numel() else col] = q[chosen].to(self.weight.dtype)
         for key in self.track_buffers:
             setattr(self, key, getattr(self, key).new_empty(0))
+
+
+@torch.no_grad()
+def after_tetra_steps(layers, step):
+    """Group calibration updates while preserving per-layer reduction inputs."""
+    active = [layer for layer in layers if layer._ranking_phase == 1 and enabled(layer.weight)]
+    if active:
+        batches = [layer.calibration_batch for layer in active]
+        sums = [layer.calibration_sum for layer in active]
+        if dist.is_initialized():
+            # Keep each all-reduce's original shape and order across all ranks.
+            # Queue them before waiting so that bookkeeping does not serialize NCCL.
+            handles = [dist.all_reduce(batch, async_op=True) for batch in batches]
+            for handle in handles:
+                handle.wait()
+        torch._foreach_add_(sums, batches)
+        torch._foreach_zero_(batches)
+    updated = set(active)
+    for layer in layers:
+        layer.after_step(step, calibration_updated=layer in updated)

@@ -41,7 +41,10 @@ def arguments():
     p.add_argument("--save-every", type=int, default=200)
     p.add_argument("--eval-every", type=int, default=100)
     p.add_argument("--eval-batches", type=int, default=2, help="fixed local microbatches per rank at each evaluation")
-    p.add_argument("--no-recompute", action="store_true")
+    memory = p.add_mutually_exclusive_group()
+    memory.add_argument("--no-recompute", action="store_true")
+    memory.add_argument("--recompute-layers", type=int,
+                        help="checkpoint the first N transformer blocks (default: all)")
     return p.parse_args()
 
 def token_loss(logits, labels):
@@ -148,7 +151,13 @@ def run():
     train = Windows(args.data / "train.bin" if args.data else None, cfg.context, cfg.vocab, seed)
     valid = Windows(args.data / "val.bin" if args.data else None, cfg.context, cfg.vocab, seed + 2000000000)
     signature = dict(model=args.model, recipe=args.recipe, seed=seed, steps=steps, batch=batch, micro=args.micro_batch,
-                     world=world, data=fingerprint(args.data), recompute=not args.no_recompute, eval_batches=args.eval_batches)
+                     world=world, data=fingerprint(args.data),
+                     recompute=not args.no_recompute and args.recompute_layers != 0, eval_batches=args.eval_batches)
+    if args.recompute_layers is not None:
+        if not 0 <= args.recompute_layers <= cfg.layers:
+            raise ValueError(f"--recompute-layers must be between 0 and {cfg.layers}")
+        if 0 < args.recompute_layers < cfg.layers:
+            signature["recompute_layers"] = args.recompute_layers
     if args.deterministic:
         signature["deterministic"] = True
     if args.grad_sync != "ddp":
@@ -172,7 +181,7 @@ def run():
     # Build on the assigned GPU so eight workers do not materialize eight
     # full FP32 models in node RAM during initialization.
     with torch.device(device):
-        net = LanguageModel(cfg, args.recipe, not args.no_recompute)
+        net = LanguageModel(cfg, args.recipe, not args.no_recompute, recompute_layers=args.recompute_layers)
     if args.init_hf and not args.resume:
         if args.model != "7b":
             raise ValueError("--init-hf is for the matching Llama-2 7B architecture")

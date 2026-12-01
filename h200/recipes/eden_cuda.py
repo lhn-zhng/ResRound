@@ -28,10 +28,7 @@ def _decode(code):
 
 
 @triton.jit
-def _estimate(X, Codes, Scales, num_groups, GROUPS: tl.constexpr):
-    group = tl.program_id(0) * GROUPS + tl.arange(0, GROUPS)
-    index = group[:, None] * 16 + tl.arange(0, 16)[None, :]
-    x = tl.load(X + index, mask=group[:, None] < num_groups, other=0.)
+def _estimate_values(x, GROUPS: tl.constexpr):
     initial = tl.max(tl.abs(x), 1) * (((17. / 16) * .93) / 6.)
     base = (initial.to(tl.int32, bitcast=True) & ~((1 << 19) - 1)).to(tl.float32, bitcast=True)
     normalized = tl.div_rn(x, tl.maximum(base[:, None], 1e-35))
@@ -42,7 +39,16 @@ def _estimate(X, Codes, Scales, num_groups, GROUPS: tl.constexpr):
     dot = _sum16(normalized * _decode(code), GROUPS)
     energy = _sum16(normalized * normalized, GROUPS)
     correction = tl.where(dot == 0., 1., tl.div_rn(energy, tl.maximum(dot, 1e-35)))
-    tl.store(Scales + group, (base * correction).to(tl.bfloat16), mask=group < num_groups)
+    return code, (base * correction).to(tl.bfloat16)
+
+
+@triton.jit
+def _estimate(X, Codes, Scales, num_groups, GROUPS: tl.constexpr):
+    group = tl.program_id(0) * GROUPS + tl.arange(0, GROUPS)
+    index = group[:, None] * 16 + tl.arange(0, 16)[None, :]
+    x = tl.load(X + index, mask=group[:, None] < num_groups, other=0.)
+    code, scale = _estimate_values(x, GROUPS)
+    tl.store(Scales + group, scale, mask=group < num_groups)
     tl.store(Codes + index, code.to(tl.int8), mask=group[:, None] < num_groups)
 
 
@@ -89,16 +95,21 @@ def scale_noise(seed, groups, device):
 
 
 def eden(x, seed):
-    width = x.shape[1]
     groups = x.numel() // 16
-    groups_per_row = width // 16
     codes = torch.empty_like(x, dtype=torch.int8)
     scales = torch.empty(groups, device=x.device, dtype=torch.bfloat16)
-    out = torch.empty_like(x, dtype=torch.bfloat16)
     launch = (triton.cdiv(groups, 64),)
     _estimate[launch](x, codes, scales, groups, GROUPS=64, enable_fp_fusion=False)
+    return finish_eden(codes, scales, seed)
+
+
+def finish_eden(codes, scales, seed):
+    groups_per_row = codes.shape[1] // 16
+    groups = scales.numel()
+    out = torch.empty_like(codes, dtype=torch.bfloat16)
+    launch = (triton.cdiv(groups, 64),)
     maximum = scales.amax()
-    noise = scale_noise(seed, groups_per_row, x.device)
+    noise = scale_noise(seed, groups_per_row, codes.device)
     _finish[launch](codes, scales, maximum, noise, out, groups, groups_per_row, GROUPS=64,
                     enable_fp_fusion=False)
     return out

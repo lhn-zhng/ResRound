@@ -76,6 +76,25 @@ bash h200/launch.sh --model 7b --recipe shared_residual --data "$DATA" \
 
 32 卡、全局 batch 512 时，建议先测每卡微批 4，每步累积 4 次；峰值显存紧张时可用 2 或 1，并使所有比较组保持一致。示例的 `--grad-sync inplace` 在累积后逐参数归约，节省一份 DDP 梯度桶。集群显存充足时，可另开短作业与默认 `--grad-sync ddp` 比较跨节点通信耗时。恢复训练时沿用原同步方式和微批。7B 的序列长度为 2048，每步共 1,048,576 tokens。示例 4000 步和初始 5 步短测沿用旧计划的量级，正式 token 总数由公司实测预算决定。每个 rank 保留完整权重与梯度，多卡时按 rank 分片保存 AdamW 状态，默认按层重计算。先记录峰值显存、稳定的整步 tokens/s、节点通信与一次 checkpoint 写盘耗时。7B 每个完整保存点仅 FP32 参数和两份 Adam 状态就约 75 GiB，按保存次数预留空间。比如每 200 步保存、共 4000 步，单方法约需 1.5 TiB 以上；TetraJet 追踪窗口还会增加状态量。用 `--save-every` 配合配额设置。同一保存点恢复使用相同 world size。H200 实机验收完成后方可引用该机的数字。
 
+### 用公司 H200 确定每步耗时
+
+先在一张 H200 上用共享残差比较重算层数。默认重算全部 32 层。减少重算可以节约前向计算，并会占用更多显存。峰值应同时在正式训练入口核对，优化器与梯度同步也占显存。源机双卡在第 2 步才显露显存上限，完整训练至少测到第 3 步。
+
+```bash
+for layers in 32 28 24 16; do
+  H200_ACCEL=1 "$PYTHON" -m h200.diagnostics.time_microbatch \
+    --model 7b --recipe shared_residual --micro-batch 4 --recompute-layers "$layers"
+done
+H200_ACCEL=1 "$PYTHON" -m h200.diagnostics.time_microbatch \
+  --model 7b --recipe awr --micro-batch 4 --accumulation 4
+H200_ACCEL=1 "$PYTHON" -m h200.diagnostics.time_microbatch \
+  --model 7b --recipe tetrajet_v2 --micro-batch 4 --tetra-phase mixed
+```
+
+AWR 和 SAR+AWR 每组 4 个微批都会重新拟合一次，输出的 `microbatch_samples_s` 可区分首次拟合与后续三次复用。TetraJet 的 `mixed` 测试使用固定种子的通道排列，复现冻结通道后的算子形状，正式训练会根据各层实测的校准统计选择通道。
+
+选好能留出显存余量的重算层数，用前面的 4 节点训练命令给各组使用相同的 `--recompute-layers N`、数据和批大小。按 `metrics.jsonl` 的 `train.tokens_per_second` 换算每步秒数，7B、全局批 512 时为 `1048576 / tokens_per_second`。排期可取预热后 20 步的整步中位数和 P90，另计验证、写盘及 TetraJet 校准和重置窗口的开销。4000 步训练的 GPU 小时为 `4000 × 整步秒数 × 32 / 3600`。已测的源机数值和计时口径见[验收记录](VALIDATION.zh-CN.md)。
+
 ## 4. 配方和正式对比
 
 | 标识 | 用途 |
