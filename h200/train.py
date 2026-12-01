@@ -48,6 +48,8 @@ def arguments():
     memory.add_argument("--no-recompute", action="store_true")
     memory.add_argument("--recompute-layers", type=int,
                         help="checkpoint the first N transformer blocks (default: all)")
+    p.add_argument("--recompute-attention-layers", type=int,
+                   help="recompute attention in the first N of the checkpointed blocks (default: all)")
     return p.parse_args()
 
 def token_loss(logits, labels):
@@ -207,6 +209,14 @@ def run():
             raise ValueError(f"--recompute-layers must be between 0 and {cfg.layers}")
         if 0 < args.recompute_layers < cfg.layers:
             signature["recompute_layers"] = args.recompute_layers
+    full_replay = args.recompute_layers if args.recompute_layers is not None else cfg.layers
+    if args.no_recompute:
+        full_replay = 0
+    if args.recompute_attention_layers is not None:
+        if not 0 <= args.recompute_attention_layers <= full_replay:
+            raise ValueError("--recompute-attention-layers must be between 0 and the number of checkpointed blocks")
+        if args.recompute_attention_layers != full_replay:
+            signature["recompute_attention_layers"] = args.recompute_attention_layers
     if args.deterministic:
         signature["deterministic"] = True
     if args.grad_sync != "ddp":
@@ -230,7 +240,9 @@ def run():
     # Build on the assigned GPU so eight workers do not materialize eight
     # full FP32 models in node RAM during initialization.
     with torch.device(device):
-        net = LanguageModel(cfg, args.recipe, not args.no_recompute, recompute_layers=args.recompute_layers)
+        net = LanguageModel(cfg, args.recipe, not args.no_recompute,
+                            recompute_layers=args.recompute_layers,
+                            recompute_attention_layers=args.recompute_attention_layers)
     if args.init_hf and not args.resume:
         if args.model != "7b":
             raise ValueError("--init-hf is for the matching Llama-2 7B architecture")
@@ -325,9 +337,12 @@ def run():
                     lr=lr, tokens_per_second=batch * cfg.context / elapsed,
                     peak_bytes=torch.cuda.max_memory_allocated(device) if device.type == "cuda" else 0))
         if step % args.eval_every == 0 or step == end:
+            # Validation uses each BF16 projection once. Reclaim the completed
+            # step's gradients and avoid retaining a cast of every weight.
+            net.zero_grad(set_to_none=True)
             net.eval()
             total = torch.zeros((), device=device)
-            with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16):
+            with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, cache_enabled=False):
                 for i in range(args.eval_batches):
                     x, y = valid.batch((i * world + rank) * args.micro_batch, args.micro_batch, device)
                     total += token_loss(net(x), y)

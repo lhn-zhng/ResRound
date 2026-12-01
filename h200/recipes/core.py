@@ -452,20 +452,45 @@ def _projection_weights(weight, recipe, tile, radius, use_packed, needs_master):
 
 class _Linear(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, recipe):
+    def forward(ctx, x, weight, recipe, omit_output):
         xf = x.reshape(-1, x.shape[-1]).bfloat16()
+        shape = (*x.shape[:-1], weight.size(0))
         sar = recipe in _ABLATION or recipe in ('sar','strong_no_residual','shared_residual','dense_residual')
         strong = recipe in _ABLATION or recipe in ('strong_no_residual','shared_residual','dense_residual')
         quartet = recipe == 'quartet_ii'
-        dense, protected = split_sar(xf) if sar else (xf,None)
+        te = recipe in ('nvfp4', 'sar')
+        corrected = recipe.endswith('_corrected')
+        ctx.recipe = recipe
+        ctx.input_shape = x.shape
+        ctx.input_dtype = x.dtype
+        ctx.weight_dtype = weight.dtype
+        if omit_output and te:
+            ctx.save_for_backward(xf, weight)
+            ctx.weight_t = None
+            return xf.new_zeros(()).expand(shape)
+
         tile, wr, xr = _ABLATION.get(recipe, (1 if strong or quartet else 16,
                                                3 if strong else 0, 1 if strong else 0))
-        qx = quantize(dense, radius=xr, protect_zero=bool(xr), metadata=False)
         shared = recipe == "shared_residual"
         from .acceleration import enabled
         pack = shared and xf.size(1) % 32 == 0 and enabled(weight)
         projection, tail, effective, master, weight_t = _projection_weights(
             weight, recipe, tile, wr, pack, needs_master=sar)
+        if not omit_output or quartet or corrected:
+            dense, protected = split_sar(xf) if sar else (xf, None)
+            qx = quantize(dense, radius=xr, protect_zero=bool(xr), metadata=False)
+        # Strong recipes use original full X for dW; standalone Quartet requantizes Xq.
+        rounded = projection if effective is None else effective
+        if corrected:
+            ctx.save_for_backward(qx.value, rounded, protected, master)
+        elif te:
+            ctx.save_for_backward(xf, weight)
+            ctx.weight_t = ref(weight_t) if weight_t is not None else None
+        else:
+            ctx.save_for_backward(qx.value if quartet else xf, rounded)
+        if omit_output:
+            return xf.new_zeros(()).expand(shape)
+
         inputs = qx.value
         if shared:
             if pack and inputs.is_contiguous():
@@ -480,22 +505,7 @@ class _Linear(torch.autograd.Function):
             y = torch.addmm(y, inputs, tail.T)
         if protected is not None:
             y = torch.addmm(y, protected, master.T)
-        # Strong recipes use original full X for dW; standalone Quartet requantizes Xq.
-        rounded = projection if effective is None else effective
-        if recipe.endswith('_corrected'):
-            ctx.save_for_backward(qx.value, rounded, protected, master)
-        elif recipe in ("nvfp4", "sar"):
-            # Keep checkpoint save metadata independent of whether this
-            # particular projection fit in the optional cache.
-            ctx.save_for_backward(xf, weight)
-            ctx.weight_t = ref(weight_t) if weight_t is not None else None
-        else:
-            ctx.save_for_backward(qx.value if quartet else xf, rounded)
-        ctx.recipe = recipe
-        ctx.input_shape = x.shape
-        ctx.input_dtype = x.dtype
-        ctx.weight_dtype = weight.dtype
-        return y.reshape(*x.shape[:-1], weight.size(0))
+        return y.reshape(shape)
 
     @staticmethod
     def backward(ctx, grad):
@@ -515,7 +525,7 @@ class _Linear(torch.autograd.Function):
                 protected, master = aux
                 dx = torch.where(protected != 0, g @ master, dx)
                 dw = torch.addmm(dw, g.T, protected)
-        return dx.reshape(ctx.input_shape).to(ctx.input_dtype),dw.to(ctx.weight_dtype),None
+        return dx.reshape(ctx.input_shape).to(ctx.input_dtype), dw.to(ctx.weight_dtype), None, None
 
 
 def linear(x, weight, bias, recipe, role):
@@ -523,5 +533,6 @@ def linear(x, weight, bias, recipe, role):
         return F.linear(x.bfloat16(),weight.bfloat16(),None if bias is None else bias.bfloat16())
     if recipe not in _ABLATION and recipe not in ('nvfp4','sar','quartet_ii','strong_no_residual','shared_residual','dense_residual'):
         raise ValueError(f"Unsupported H200 projection recipe {recipe!r}")
-    out = _Linear.apply(x,weight,recipe)
+    from .weight_cache import replays_terminal_projection
+    out = _Linear.apply(x, weight, recipe, role == "fc2" and replays_terminal_projection())
     return out if bias is None else out+bias.to(out.dtype)

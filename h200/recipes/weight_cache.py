@@ -3,6 +3,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 
 _active = ContextVar("projection_weight_cache", default=None)
+_terminal_replay = ContextVar("terminal_projection_replay", default=False)
 
 
 class WeightCache:
@@ -66,14 +67,22 @@ def weight_cache(max_mib):
     return _weight_cache(max_mib) if max_mib else nullcontext()
 
 
-def checkpoint_context(recompute_context):
+def replays_terminal_projection():
+    return _terminal_replay.get()
+
+
+def checkpoint_context(recompute_context, *, omit_terminal_output=False):
     cache = _active.get()
-    if cache is None:
+    if cache is None and not omit_terminal_output:
         return nullcontext(), recompute_context()
 
     @contextmanager
     def replay():
-        with _activate(cache), recompute_context():
-            yield
+        token = _terminal_replay.set(omit_terminal_output)
+        try:
+            with _activate(cache), recompute_context():
+                yield
+        finally:
+            _terminal_replay.reset(token)
 
     return nullcontext(), replay()

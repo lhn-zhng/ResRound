@@ -10,7 +10,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .acceleration import enabled
-from .weight_cache import active_weight_cache
+from .weight_cache import active_weight_cache, replays_terminal_projection
 
 
 _REPLAY = ContextVar("tetrajet_replay", default=False)
@@ -163,7 +163,7 @@ def _tetra_weights(weight, dtype, low, high, layout):
 
 class _TetraFunction(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, bias, low, high, layout):
+    def forward(ctx, x, weight, bias, low, high, layout, omit_output):
         flat = x.reshape(-1, x.size(-1))
         mixed = high.numel() != 0
         if enabled(flat) and mixed:
@@ -174,14 +174,16 @@ class _TetraFunction(torch.autograd.Function):
             x4 = _qdq(flat[:, low] if mixed else flat)
             x8 = _mxfp8(flat[:, high]) if mixed else x.new_empty(0)
         w4, w8, wq = _tetra_weights(weight, x.dtype, low, high, layout)
-        out = _mm(x4, w4)
-        if mixed:
-            out += _mm(x8, w8)
         ctx.save_for_backward(x4, wq, x8, low, high)
         # Match source draw order: seed_dw first, seed_dx second.
         ctx.seeds = torch.randint(0, 2**32, (2,), dtype=torch.int64, device="cpu").tolist()
         ctx.input_shape, ctx.bias, ctx.input_dtype = x.shape, bias is not None, x.dtype
         ctx.weight_dtype = weight.dtype
+        if omit_output:
+            return flat.new_zeros((), dtype=torch.bfloat16).expand(*x.shape[:-1], weight.size(0))
+        out = _mm(x4, w4)
+        if mixed:
+            out += _mm(x8, w8)
         if bias is not None:
             out += bias
         return out.reshape(*x.shape[:-1], -1).bfloat16()
@@ -215,12 +217,13 @@ class _TetraFunction(torch.autograd.Function):
         # Preserve the gradient cast made by the original BF16 weight
         # conversion before it accumulated into the master parameter.
         dw = dw.to(ctx.input_dtype).to(ctx.weight_dtype)
-        return dx.reshape(ctx.input_shape).to(ctx.input_dtype), dw, db, None, None, None
+        return dx.reshape(ctx.input_shape).to(ctx.input_dtype), dw, db, None, None, None, None
 
 
 class TetraLinear(nn.Linear):
-    def __init__(self, inputs, outputs, bias=True):
+    def __init__(self, inputs, outputs, bias=True, *, role=None):
         super().__init__(inputs, outputs, bias=bias)
+        self.terminal = role == "fc2"
         self.record_start = 501
         self.record_steps = 50
         self.reset_start = int(os.environ.get("H200_TETRA_RESET_START", "11000"))
@@ -261,7 +264,8 @@ class TetraLinear(nn.Linear):
         dtype = torch.bfloat16 if torch.is_autocast_enabled(x.device.type) else x.dtype
         layout = (self.channel_order, self.channel_order._version, self._ranking_phase, self.high_count)
         return _TetraFunction.apply(x.to(dtype), self.weight,
-                                    self.bias.to(dtype) if self.bias is not None else None, low, high, layout)
+                                    self.bias.to(dtype) if self.bias is not None else None, low, high, layout,
+                                    self.terminal and replays_terminal_projection())
 
     @torch.no_grad()
     def after_step(self, step, *, calibration_updated=False):

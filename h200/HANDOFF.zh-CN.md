@@ -78,20 +78,22 @@ bash h200/launch.sh --model 7b --recipe shared_residual --data "$DATA" \
 
 ### 用公司 H200 确定每步耗时
 
-先在一张 H200 上用共享残差比较重算层数。默认重算全部 32 层。减少重算可以节约前向计算，并会占用更多显存。峰值应同时在正式训练入口核对，优化器与梯度同步也占显存。源机双卡在第 2 步才显露显存上限，完整训练至少测到第 3 步。
+32 卡、全局批 512 时，每卡每步处理 16 条序列。先固定这 16 条，用同一模型配方对照微批 4、8、16，对应累积 4、2、1 次。在源机上，7B 共享残差以微批 16、全层重算和重叠归约稳定完成了三次更新与验证。正式对比使用相同的微批大小、数据和学习率。切换微批会改变随机舍入分组，应为不同配置使用独立输出目录。
 
 ```bash
-for layers in 32 28 24 16; do
+for micro in 4 8 16; do
   H200_ACCEL=1 "$PYTHON" -m h200.diagnostics.time_microbatch \
-    --model 7b --recipe shared_residual --micro-batch 4 --recompute-layers "$layers"
+    --model 7b --recipe shared_residual --micro-batch "$micro" --accumulation "$((16 / micro))"
 done
 H200_ACCEL=1 "$PYTHON" -m h200.diagnostics.time_microbatch \
-  --model 7b --recipe tetrajet_v2 --micro-batch 4 --tetra-phase mixed
+  --model 7b --recipe tetrajet_v2 --micro-batch 16 --tetra-phase mixed
 ```
 
-TetraJet 的 `mixed` 测试使用固定种子的通道排列，复现冻结通道后的算子形状，正式训练会根据各层实测的校准统计选择通道。
+TetraJet 的 `mixed` 测试使用固定种子的通道排列复现冻结通道后的算子形状，正式训练根据各层实测统计选择通道。微批测试包含训练前向、重算和反向。记录 optimizer 状态创建后各 rank 的实际峰值显存，并跑一次 BF16 验证。新版本在验证前释放训练梯度，验证前向也关闭 BF16 权重副本缓存。
 
-选好能留出显存余量的重算层数，用前面的 4 节点训练命令给各组使用相同的 `--recompute-layers N`、数据和批大小。按 `metrics.jsonl` 的 `train.tokens_per_second` 换算每步秒数，7B、全局批 512 时为 `1048576 / tokens_per_second`。排期可取预热后 20 步的整步中位数和 P90，另计验证、写盘及 TetraJet 校准和重置窗口的开销。4000 步训练的 GPU 小时为 `4000 × 整步秒数 × 32 / 3600`。已测的源机数值和计时口径见[验收记录](VALIDATION.zh-CN.md)。
+默认重算每层的注意力与 MLP。显存充足时可先在选定的微批上试 `--recompute-layers 32 --recompute-attention-layers 24`，即前 24 层重算整个块，后 8 层只重算 MLP。训练和时间诊断都接受这两个参数。`--recompute-attention-layers` 的范围为 0 到启用重算的层数。尾部未重算的层保留完整激活。
+
+按 `metrics.jsonl` 的 `train.tokens_per_second` 换算每步秒数。7B、全局批 512 时为 `1048576 / tokens_per_second`。排期可取预热后 20 步的整步中位数和 P90，另计验证、写盘及 TetraJet 校准和重置窗口的开销。4000 步训练的 GPU 小时为 `4000 × 整步秒数 × 32 / 3600`。[源机实测](VALIDATION.zh-CN.md)
 
 比较通信时，沿用相同的 32 卡、数据、全局批和重算层数，分别跑 `--grad-sync inplace` 与 `--grad-sync overlap`。后者在最后一个微批反向时按固定参数顺序启动 NCCL 归约，等所有梯度归约完成后再裁剪和更新。恢复训练时沿用同一同步方式。
 

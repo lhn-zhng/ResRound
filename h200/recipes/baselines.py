@@ -137,7 +137,7 @@ class ComparisonLinear(nn.Linear):
 
 def make_linear(in_features, out_features, bias, recipe, role):
     if recipe == "tetrajet_v2":
-        return TetraLinear(in_features, out_features, bias)
+        return TetraLinear(in_features, out_features, bias, role=role)
     if recipe in ("quartet_ii", "awr", "sar_awr"):
         return ComparisonLinear(in_features, out_features, bias, recipe, role)
     raise ValueError(f"Unknown comparison recipe {recipe!r}")

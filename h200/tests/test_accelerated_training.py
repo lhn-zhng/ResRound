@@ -50,6 +50,27 @@ class AcceleratedTrainingTests(unittest.TestCase):
         finally:
             set_rounding_counter(0)
 
+    def test_terminal_projection_replay(self):
+        from h200.recipes.weight_cache import checkpoint_context
+
+        def replay_full_projection(context, **_options):
+            return checkpoint_context(context, omit_terminal_output=False)
+
+        try:
+            recipes = ("shared_residual", "nvfp4", "quartet_ii", "tetrajet_v2",
+                       "sar_qii_joint_corrected")
+            for recipe in recipes:
+                with self.subTest(recipe=recipe):
+                    with patch("h200.model.checkpoint_context", replay_full_projection):
+                        original = self._trajectory("1", recipe, cache_mib=1)
+                    optimized = self._trajectory("1", recipe, cache_mib=1)
+                    for left, right in zip(original[:3], optimized[:3], strict=True):
+                        torch.testing.assert_close(left, right, rtol=0, atol=0)
+                    for name, tensor in original[3].items():
+                        torch.testing.assert_close(tensor, optimized[3][name], rtol=0, atol=0)
+        finally:
+            set_rounding_counter(0)
+
     def test_matched_trajectories(self):
         try:
             for recipe in ("shared_residual", "strong_no_residual", "nvfp4"):

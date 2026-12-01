@@ -1,6 +1,7 @@
 """Torch/Hopper runner for the model dimensions and projection roles of the source runs."""
 import math
 from contextlib import nullcontext
+from functools import partial
 from dataclasses import dataclass
 
 import torch
@@ -66,7 +67,7 @@ class Block(nn.Module):
         self.fc2 = Projection(cfg.ff, cfg.width, cfg.gpt2, recipe, "fc2")
         self.dropout = nn.Dropout(cfg.dropout)
 
-    def forward(self, x, rotary):
+    def attention(self, x, rotary):
         b, t, w = x.shape
         d = w // self.cfg.heads
         # Megatron stores Q, K, V consecutively within each attention head.
@@ -79,7 +80,9 @@ class Block(nn.Module):
             q, k = rotate(q), rotate(k)
         attn = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
                                                dropout_p=self.cfg.dropout if self.training else 0., is_causal=True)
-        x = x + self.dropout(self.proj(attn.transpose(1, 2).reshape(b, t, w)))
+        return x + self.dropout(self.proj(attn.transpose(1, 2).reshape(b, t, w)))
+
+    def mlp(self, x):
         mid = self.fc1(self.post_attention_norm(x))
         if self.cfg.gpt2:
             mid = F.gelu(mid, approximate="tanh")
@@ -88,13 +91,21 @@ class Block(nn.Module):
             mid = F.silu(gate) * value
         return x + self.dropout(self.fc2(mid))
 
+    def forward(self, x, rotary):
+        return self.mlp(self.attention(x, rotary))
+
 class LanguageModel(nn.Module):
-    def __init__(self, cfg, recipe, recompute=True, *, recompute_layers=None):
+    def __init__(self, cfg, recipe, recompute=True, *, recompute_layers=None,
+                 recompute_attention_layers=None):
         super().__init__()
         if recompute_layers is not None and (not recompute or not 0 <= recompute_layers <= cfg.layers):
             raise ValueError(f"recompute_layers must be between 0 and {cfg.layers} with recompute enabled")
         self.cfg, self.recompute, self.recipe = cfg, recompute, recipe
-        self.recompute_layers = cfg.layers if recompute_layers is None else recompute_layers
+        self.recompute_layers = (cfg.layers if recompute_layers is None else recompute_layers) if recompute else 0
+        self.recompute_attention_layers = (self.recompute_layers if recompute_attention_layers is None
+                                           else recompute_attention_layers)
+        if not 0 <= self.recompute_attention_layers <= self.recompute_layers:
+            raise ValueError("recompute_attention_layers must be between 0 and recompute_layers")
         self.embedding = nn.Embedding(cfg.vocab, cfg.width)
         self.position = nn.Embedding(cfg.context, cfg.width) if cfg.gpt2 else None
         self.drop = nn.Dropout(cfg.dropout)
@@ -129,10 +140,19 @@ class LanguageModel(nn.Module):
         if self.recompute and self.training and self.recipe in BASELINES:
             from .recipes.baselines import baseline_recompute
             recompute_context = baseline_recompute
+        # FC2 is followed only by the residual add in these blocks.
+        # Checkpoint replay needs FC2's saved operands, but its output has no
+        # consumer that saves a tensor for backward.
+        replay_context = partial(checkpoint_context, recompute_context,
+                                 omit_terminal_output=self.cfg.dropout == 0 and x.is_cuda)
         for index, block in enumerate(self.blocks):
-            if self.recompute and self.training and index < self.recompute_layers:
-                x = checkpoint(block, x, rotary, use_reentrant=False,
-                               context_fn=lambda: checkpoint_context(recompute_context))
-            else:
+            if not self.training or index >= self.recompute_layers:
                 x = block(x, rotary)
+            elif index < self.recompute_attention_layers:
+                x = checkpoint(block, x, rotary, use_reentrant=False,
+                               context_fn=replay_context)
+            else:
+                x = block.attention(x, rotary)
+                x = checkpoint(block.mlp, x, use_reentrant=False,
+                               context_fn=replay_context)
         return self.head(self.norm(x))
