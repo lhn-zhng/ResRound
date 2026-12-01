@@ -31,6 +31,8 @@ export PYTHON="$(cd ../runtime/venv/bin && pwd)/python"
 
 ## 2. 先验收一条完整链路
 
+跳板机交付目录带有 `resround-smoke-data.tar.gz` 和 `SMOKE-DATA.zh-CN.md`。数据包内有从原索引导出的 345M、1.24B、7B 训练和验证样本。现场可以直接用它核对真实 token 的读入、一次更新和 BF16 验证。长训所需的完整语料另按数据说明准备。
+
 先用 `"$PYTHON" -m h200.tests.test_core --device cuda` 对照随包 Blackwell 样本，记录舍入结果、前向和两种梯度的误差；参考范围见[验收记录](VALIDATION.zh-CN.md)。然后在一张卡上运行小模型，命令分别保存一步并恢复到第二步。合成数据只用于检查执行和通信，实验结果依赖真实 token 数据。每个新实验使用独立输出目录。
 
 ```bash
