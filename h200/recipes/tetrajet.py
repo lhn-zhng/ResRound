@@ -9,6 +9,7 @@ import torch.distributed as dist
 from torch import nn
 from torch.nn import functional as F
 
+from ascend910b import ops as ascend
 from .acceleration import enabled
 from .weight_cache import (active_weight_cache, capture_checkpoint_output, replays_terminal_projection,
                            take_checkpoint_output)
@@ -67,6 +68,14 @@ def _qdq(matrix, seed=None, *, detail=False):
     for start in range(0, matrix.size(0), rows):
         v = _pad_columns(matrix[start:start + rows].float(), 128)
         groups = v.reshape(v.size(0), -1, 8, 16)
+        if matrix.device.type == "npu":
+            noise = None if seed is None else ascend.tetra_noise(groups, seed + start * v.size(1) * 0x9E3779B1)
+            value, scale, index = ascend.chunk_operator(ascend.tetra_chunk, matrix)(groups, noise)
+            result.append(value.reshape_as(v)[:, :n])
+            if detail:
+                scale_result.append(scale.expand_as(groups).reshape_as(v)[:, :n])
+                code_result.append(index.reshape_as(v)[:, :n])
+            continue
         amax = groups.abs().amax(dim=-1, keepdim=True)
         outer = amax.amax(dim=-2, keepdim=True) / (448 * 6)
         outer = torch.where(outer == 0, 1., outer)
@@ -87,7 +96,7 @@ def _qdq(matrix, seed=None, *, detail=False):
         if detail:
             scale_result.append(scale.expand_as(groups).reshape_as(v)[:, :n])
             code_result.append(code_index.reshape_as(v)[:, :n].to(torch.uint8))
-    value = torch.cat(result, dim=0)
+    value = result[0] if len(result) == 1 else torch.cat(result, dim=0)
     if detail:
         return value, torch.cat(scale_result), torch.cat(code_result)
     return value
@@ -101,7 +110,8 @@ def _mxfp8(matrix):
     groups = _pad_columns(matrix.float(), 32).reshape(matrix.size(0), -1, 32)
     amax = groups.abs().amax(dim=-1, keepdim=True)
     scale = (amax / 448).clamp_min(2.0 ** -126).log2().ceil().exp2()
-    q = (groups / scale).clamp(-448, 448).to(torch.float8_e4m3fn).float() * scale
+    z = groups / scale
+    q = (ascend.e4m3(z) if matrix.device.type == "npu" else z.clamp(-448, 448).to(torch.float8_e4m3fn).float()) * scale
     return q.flatten(1)[:, :n]
 
 

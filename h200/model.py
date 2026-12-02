@@ -9,6 +9,7 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
+from ascend910b import ops as ascend
 from .recipes.activations import RMSNorm, split_qkv, swiglu
 from .recipes.weight_cache import ProjectionReplayBudget, checkpoint_context
 
@@ -77,9 +78,13 @@ class Block(nn.Module):
         # Megatron stores Q, K, V consecutively within each attention head.
         qkv = self.qkv(self.input_norm(x)).reshape(b, t, self.cfg.heads, 3, d)
         q, k, v = split_qkv(qkv, rotary)
-        attn = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
-                                               dropout_p=self.cfg.dropout if self.training else 0., is_causal=True)
-        return x + self.dropout(self.proj(attn.transpose(1, 2).reshape(b, t, w)))
+        dropout = self.cfg.dropout if self.training else 0.
+        if ascend.accelerated(q):
+            attn = ascend.attention(q, k, v, dropout)
+        else:
+            attn = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
+                                                  dropout_p=dropout, is_causal=True).transpose(1, 2)
+        return x + self.dropout(self.proj(attn.reshape(b, t, w)))
 
     def mlp(self, x):
         mid = self.fc1(self.post_attention_norm(x))
@@ -146,11 +151,11 @@ class LanguageModel(nn.Module):
         # Checkpoint replay needs FC2's saved operands, but its output has no
         # consumer that saves a tensor for backward.
         replay_context = partial(checkpoint_context, recompute_context,
-                                 omit_terminal_output=self.cfg.dropout == 0 and x.is_cuda)
+                                 omit_terminal_output=self.cfg.dropout == 0 and (x.is_cuda or ascend.accelerated(x)))
         # The last eligible blocks replay first and release retained outputs
         # before earlier blocks run backward.
         budgets = []
-        if self.training and x.is_cuda:
+        if self.training and (x.is_cuda or ascend.accelerated(x)):
             fc1_width = self.cfg.ff if self.cfg.gpt2 else 2 * self.cfg.ff
             tokens = x.shape[0] * x.shape[1]
             for role, mib, width, limit in (

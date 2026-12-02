@@ -3,6 +3,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from ascend910b.ops import accelerated
 from .acceleration import enabled
 
 
@@ -19,6 +20,9 @@ class RMSNorm(nn.RMSNorm):
 
 
 def swiglu(x):
+    if accelerated(x):
+        import torch_npu
+        return torch_npu.npu_swiglu(x, dim=-1)
     if (x.dtype == torch.bfloat16 and x.is_contiguous() and x.size(-1) % 2 == 0
             and 0 < x.numel() <= 2**31 - 1 and enabled(x)):
         from .activation_cuda import swiglu as fused

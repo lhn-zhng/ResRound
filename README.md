@@ -1,6 +1,8 @@
 # ResRound
 
-This branch includes a Hopper training backend with fused CUDA quantization, comparison recipes and multi-node launch scripts. Start with the [H200 offline handoff](h200/HANDOFF.zh-CN.md), [public training data](h200/DATA.zh-CN.md), and [validation results](h200/VALIDATION.zh-CN.md).
+昇腾 910B 离线训练、八种配方、环境导入和整步测速见[中文交接文档](ascend910b/HANDOFF.zh-CN.md)。
+
+The shared trainer also includes a Hopper training backend with fused CUDA quantization, comparison recipes and multi-node launch scripts. Start with the [H200 offline handoff](h200/HANDOFF.zh-CN.md), [public training data](h200/DATA.zh-CN.md), and [validation results](h200/VALIDATION.zh-CN.md).
 
 Reference implementation for **ResRound: Improving Native NVFP4 Training via
 Sparse Activation Residuals and Activation-Aware Weight Rounding**.

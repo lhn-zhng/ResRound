@@ -2,6 +2,8 @@
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 
+from ascend910b.ops import accelerated
+
 _active = ContextVar("projection_weight_cache", default=None)
 _terminal_replay = ContextVar("terminal_projection_replay", default=False)
 _capture_output = ContextVar("capture_projection_output", default=None)
@@ -15,7 +17,7 @@ class WeightCache:
         self.entries = {}
 
     def get(self, weight, recipe):
-        if not weight.is_cuda:
+        if not (weight.is_cuda or accelerated(weight)):
             return None
         key = weight, recipe
         entry = self.entries.get(key)
@@ -28,10 +30,10 @@ class WeightCache:
         return None
 
     def fits(self, weight, size):
-        return weight.is_cuda and size <= self.budget - self.used
+        return (weight.is_cuda or accelerated(weight)) and size <= self.budget - self.used
 
     def put(self, weight, recipe, operands):
-        if not weight.is_cuda:
+        if not (weight.is_cuda or accelerated(weight)):
             return
         # Callers deduplicate fields that refer to the same tensor.
         size = sum(tensor.numel() * tensor.element_size() for tensor in operands if tensor is not None)

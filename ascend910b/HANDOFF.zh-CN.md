@@ -1,0 +1,69 @@
+# ResRound 昇腾 910B 离线训练交接
+
+本分支以可运行的 H200 交付提交 `74518a4` 为起点。训练入口共用模型、数据窗口、学习率日程和八种方法的前反向定义。在 910B 上，权重、激活和梯度按各自配方量化，再解码为 BF16 做矩阵乘。基础 NVFP4、SAR、Quartet-II、TetraJet-v2、强无残差、全宽残差、两权重共享残差和 BF16 均有入口。报告 910B 的结果时请注明 BF16 GEMM 数值模拟。
+
+## 带进内网的文件
+
+按宿主机 `uname -m` 选镜像。aarch64 带 `910b-arm64.oci.tar`，x86_64 带 `910b-amd64.oci.tar`。另带 `resround-910b-code.tar.gz`、`resround-smoke-data.tar.gz`、所选架构的 `SHA256SUMS-ARCH` 及 `wheels/` 下对应架构的 safetensors wheel。正式数据使用交接好的小端 uint32 的 train.bin 和 val.bin；完整语料、授权模型权重需另行上传。正式训练支持从零初始化，或为 7B 指定匹配的 Llama-2 本地权重目录。[数据来源与转换](../h200/DATA.zh-CN.md)
+
+交付镜像来自官方 Triton-Ascend 镜像仓库，固定 910B、Ubuntu 24.04、Python 3.11、PyTorch 2.7.1、torch_npu 2.7.1.post8、CANN 9.1.0。宿主机使用现场已部署且与镜像兼容的 Ascend 驱动、固件及容器设备配置。每个 CPU 架构的上游 manifest digest 固定在 images.sh 中。[官方镜像版本表](https://github.com/triton-lang/triton-ascend/blob/main/docker/OVERVIEW.md) · [torch_npu 与 CANN 配套表](https://github.com/Ascend/pytorch/blob/master/COMPATIBILITY.md)
+
+在交付目录下执行以下命令。最后一条在每台宿主机导入镜像并标记为 `resround-910b:offline`。集群由调度平台管理镜像时，使用平台的本地导入功能。
+
+```bash
+case "$(uname -m)" in aarch64|arm64) arch=arm64 ;; x86_64) arch=amd64 ;; esac
+sha256sum -c "SHA256SUMS-$arch"
+tar -xzf resround-910b-code.tar.gz
+tar -xzf resround-smoke-data.tar.gz
+bash ResRound/ascend910b/images.sh load "$arch"
+```
+
+使用这个镜像创建 NPU 训练作业，挂载调度器分配的 910B 设备、驱动、共享数据及输出目录。启动后先运行 `npu-smi info`，再在容器内执行以下命令。示例假设交付目录挂载在 /work。可选的本地 HF 初始化依赖可用 `python3 -m pip install --no-index --find-links=/work/wheels safetensors==0.5.3` 安装。
+
+```bash
+cd /work/ResRound
+export PYTHON="$(command -v python3)"
+python3 -m ascend910b.check --device npu
+OUT=/work/runs/910b-smoke NPUS_PER_NODE=1 bash ascend910b/smoke.sh
+```
+
+设备检查覆盖 E4M3 边界、量化代码、尺度搜索、共享残差拟合、TetraJet 随机舍入、Hadamard 与 EDEN，还会比较 Blackwell 固定张量的前反向结果以及因果融合注意力的输出和梯度。smoke 训练会对八种方法逐一保存和恢复。首次 8 卡 HCCL 验收把 NPUS_PER_NODE 改为 8、OUT 改成新目录。
+
+## 用真实样本跑训练入口
+
+```bash
+NPUS_PER_NODE=1 bash ascend910b/launch.sh --model 345m --recipe shared_residual \
+  --data /work/smoke-data/345m --steps 2 --micro-batch 1 --global-batch 1 \
+  --eval-every 1 --eval-batches 1 --out /work/runs/345m-real-smoke
+```
+
+正式训练换入完整训练集。1.24B 选择 `--model 1p24b`，7B 选择 `--model 7b`。多节点在各节点运行同一个命令，设置相同的 NNODES、NPUS_PER_NODE、MASTER_ADDR、MASTER_PORT，以及各不相同的 NODE_RANK。节点共享输出目录，HCCL 网络使用平台分配的通信接口。恢复时沿用原 world size、微批、优化设置与日程，添加 `--resume`。训练入口保存每个 rank 的 CPU 和 NPU RNG。
+
+默认数据并行每张卡保存全量 FP32 主权重和梯度，多卡分片 AdamW 状态；7B 仅主权重和梯度就约 50 GiB/卡，另需激活、工作区和分片状态。32 GiB 卡优先运行 345M 或 1.24B；这版入口的 7B 需要更大的单卡显存。64 GiB 卡也要用目标配方和微批验收峰值，无法仅凭卡数保证可运行。显存紧张可先把 `ASCEND_WEIGHT_CACHE_MIB=0`、微批设为 1，并保留重计算。
+
+## 哪些计算已减掉
+
+| 路径 | 实现与现场可调项 |
+| --- | --- |
+| 八种方法的注意力 | 默认调用 torch_npu 的因果融合注意力，复用设备上的因果掩码，按训练配置传递 dropout。Llama 的 MLP 使用融合 SwiGLU。 |
+| 重复量化与配对拟合 | 复用同一优化器步内的确定性权重，跨微批、激活重计算共享。缓存按权重版本校验，步尾清空。默认上限 512 MiB/卡，可用 `--weight-cache-mib` 改大小。共享残差的九种配对复用左右各三组候选值。 |
+| 重计算 | 对符合条件的无 dropout 低比特模型，跳过反向重放中没有消费者的 FC2 输出投影。可通过 `--recompute-layers` 调整重计算层数，或分别设置 `--replay-output-cache-mib` 与 `--replay-qkv-cache-mib` 保留一部分投影输出。 |
+| 参数更新与多卡通信 | 加速模式使用 foreach AdamW。DDP 在梯度累积的前几个微批跳过同步，默认使用梯度桶视图。另有 `--grad-sync inplace` 和 `overlap`，供目标集群测试通信和显存差异。 |
+| FP4 尺度和反向 | 910B 以 FP32/整数实现 E4M3 及相邻尺度搜索。可选 TorchAir 图覆盖行/块量化、配对拟合、TetraJet 的分组量化和 EDEN。在图模式下，RHT16/128 分解为 4/7 级蝶形加减，Quartet 族按块连接旋转和 EDEN 首遍估计，省去完整 FP32 旋转矩阵结果的写回。 |
+
+`ASCEND_ACCEL=1` 为默认。额外的 `ASCEND_GRAPH=1` 需先以相同环境运行 `ASCEND_GRAPH=1 python3 -m ascend910b.check --device npu`，再比较计时。图首次编译会增加预热时间，计算顺序也会影响 FP32 末位。图编译报错时错误会直接显示。可用 `ASCEND_GRAPH=0` 单独使用默认加速。参考组使用 `ASCEND_ACCEL=0 ASCEND_GRAPH=0`。[融合注意力接口](https://www.hiascend.com/doc_center/source/zh/CANNCommunityEdition/80RC1alpha003/apiref/fmkadptapi/ptaoplist_000442.html)
+
+## 测完整训练步
+
+下面的命令在一节点 8 卡上测试全部八种配方，每种先测参考，再测加速。基准默认使用从固定种子生成的数据；想把数据拷贝也按实际负载计入，就传正式 `--data`。例子使用 345M，现场有余量时再换正式目标模型和微批。rank 0 按各步最慢 rank 的耗时记录，预热后取中位数。每个完整步含梯度累积、同步、裁剪和 AdamW 更新。为节省时间和存储，测速跳过验证与落盘，输出到独立目录。
+
+```bash
+NPUS_PER_NODE=8 python3 -m ascend910b.bench --model 345m --global-batch 32 \
+  --micro-batch 1 --warmup 5 --measure 10 --out /work/runs/bench-345m
+```
+
+结果在 `summary.json` 和每条轨迹的 `metrics.jsonl`，含秒/整步、tokens/s、各 rank 的最高显存与结束训练 loss。图模式通过数值检查后加 `--modes reference fast graph`。TetraJet 默认测训练起始阶段；为单独测冻结混合通道后的开销，增加 `--recipes tetrajet_v2 --tetra-phase frozen` 并换新目录。该选项仅在测速时使用固定随机通道排列，正式实验仍按训练数据完成校准。
+
+## 交付前验证
+
+本地 CPU 检查跑通八种方法的前向、反向、更新、验证、保存及恢复。三步连续运行与一步后恢复再跑两步的训练和验证 loss 逐点相同。两层、两微批的小模型中，配对拟合调用从 32 次降到 8 次；在缓存容纳测试权重时，八种方法开启缓存与重放优化前后的参数梯度逐元素一致。单独对照了 E4M3 中点、随机舍入、配对结果、旋转及 EDEN，并通过已有 Blackwell 固定张量的 CPU 数值回归。设备端的 CANN 编译、八卡 HCCL、显存上限和真实整步速度待公司 910B 现场测定。

@@ -19,6 +19,8 @@ from weakref import ref
 import torch
 from torch.nn import functional as F
 
+from ascend910b import ops as ascend
+
 
 @lru_cache(maxsize=32)
 def _levels(device):
@@ -26,11 +28,22 @@ def _levels(device):
 
 
 def _decode(c):
+    if c.device.type == "npu":
+        return ascend.levels(c)
     return _levels(c.device)[c.abs().long()] * c.sign()
 
 
 def _codes(v, stochastic=False):
     """E2M1 round-to-nearest-even, or probability-proportional stochastic rounding."""
+    if v.device.type == "npu":
+        if not stochastic:
+            return ascend.codes(v).to(torch.int8)
+        a = v.abs()
+        hi = 1 + (a > .5).int() + (a > 1.) + (a > 1.5) + (a > 2.) + (a > 3.) + (a > 4.)
+        low = ascend.levels(hi - 1)
+        prob = (a - low) / (ascend.levels(hi) - low)
+        code = hi - 1 + (torch.rand_like(a) < prob)
+        return torch.where(v < 0, -code, code).to(torch.int8)
     a = v.abs().contiguous()
     levels = _levels(v.device)
     if stochastic:
@@ -46,6 +59,8 @@ def _codes(v, stochastic=False):
 
 
 def _fp8(v):
+    if v.device.type == "npu":
+        return ascend.e4m3_value(ascend.e4m3_code(v))
     return v.clamp(0, 448).to(torch.float8_e4m3fn)
 
 
@@ -83,7 +98,8 @@ def quantize(x, *, tile=1, radius=0, protect_zero=False, global_scale=None,
         amax = _absolute_max(x) if amax is None else amax.float()
         # Use a correctly rounded FP32 divide also on CUDA, where division by a
         # Python scalar can lower to multiplication by a rounded reciprocal.
-        global_scale = (amax.double() / divisor).float()
+        global_scale = (amax / amax.new_tensor(divisor) if x.device.type == "npu"
+                        else (amax.double() / divisor).float())
     # A zero global scale is meaningful. Only guard division by zero.
     # Triton constant-folds /2688 in the fitter to a multiply; the baseline
     # producer forms the true divide. One ULP matters at E2M1 midpoints.
@@ -113,8 +129,25 @@ def quantize(x, *, tile=1, radius=0, protect_zero=False, global_scale=None,
     for start in range(0, rows, step):
         block = x[start:start + step]
         n = block.shape[0]
-        raw = F.pad(block, (0, width-cols, 0, (-n) % tile)).float()
+        raw = block if width == cols and n % tile == 0 else F.pad(block, (0, width-cols, 0, (-n) % tile))
+        raw = raw.float()
         group = raw.reshape(-1, width // 16, 16)
+        if x.device.type == "npu" and not four_six:
+            if radius:
+                code, scale = ascend.chunk_operator(ascend.row_search, x)(
+                    group, global_scale, refit_global, radius, protect_zero)
+            else:
+                # Draw on the rank RNG outside the compiled graph to preserve replay.
+                noise = torch.rand_like(group) if stochastic else None
+                code, scale = ascend.chunk_operator(ascend.block_quantize, x)(
+                    group, global_scale, tile, inherited, noise)
+            dest = slice(start, start + n)
+            if decode:
+                data[dest] = (ascend.levels(code) * scale).reshape(-1, width)[:n, :cols]
+            if metadata:
+                code_store[dest] = code.reshape(-1, width)[:n, :cols]
+                scale_store[dest] = scale[:n]
+            continue
         peak = group.abs().amax(-1, keepdim=True)
         if tile == 16:
             peak = peak.reshape(-1, 16, width // 16, 1).amax(1, keepdim=True).expand(-1, 16, -1, -1).reshape_as(peak)
@@ -166,7 +199,7 @@ def split_sar(x, rho=.003):
     return torch.where(mask, 0., x), torch.where(mask, x, 0.)
 
 
-def shared_weights(w, primary):
+def shared_weights(w, primary, *, peak=None):
     """Joint adjacent-code search, followed by inherited-scale FP4 coding of 2b."""
     rows, cols = w.shape
     if cols % 32:
@@ -181,10 +214,14 @@ def shared_weights(w, primary):
     step = max(1, 2**19 // cols)
     # The wide kernel recomputes the global factor as a multiply by the
     # rounded reciprocal when fitting pairs and packing their half-width tail.
-    wide_global = w.abs().amax().float() * (1. / 2688.)
+    wide_global = (_absolute_max(w) if peak is None else peak) * (1. / 2688.)
     for start in range(0, rows, step):
         s = slice(start, start + step)
         micro = _fp8(primary.scale[s] / primary.global_scale.clamp_min(1e-35))
+        if w.device.type == "npu":
+            main[s], offsets[s] = ascend.chunk_operator(ascend.fit_chunk, w)(
+                w[s], primary.codes[s], micro.float() * wide_global)
+            continue
         scale = (micro.float() * wide_global).expand(-1, -1, 8)
         left, right = w[s].float().reshape(-1, cols//16, 8, 2).unbind(-1)
         lcode, rcode = primary.codes[s].reshape(-1, cols//16, 8, 2).unbind(-1)
@@ -211,7 +248,7 @@ def shared_weights(w, primary):
                 best = torch.minimum(best, cost)
         main[s] = torch.stack((chosen_l, chosen_r), -1).reshape(-1, cols)
         offsets[s] = chosen_b.reshape(-1, cols//2)
-    correction = quantize(offsets*2, global_scale=wide_global).value
+    correction = quantize(offsets*2, global_scale=wide_global, metadata=False).value
     effective = (main.float().unflatten(-1, (-1, 2)) + .5 * correction.float().unsqueeze(-1)).flatten(-2).bfloat16()
     return main, correction, effective
 
@@ -233,7 +270,8 @@ def _hadamard_transpose(size, device):
 
 def _rotate(x, signs):
     size = signs.numel()
-    padded = F.pad(x, (0, (-x.shape[-1]) % size))
+    pad = (-x.shape[-1]) % size
+    padded = F.pad(x, (0, pad)) if pad else x
     ht = _hadamard_transpose(size, x.device)
     # The native RHT kernel keeps FP32 products before EDEN quantization.
     # BF16-rounded Hadamard entries and BF16 inputs are exactly representable.
@@ -263,6 +301,9 @@ def _apply_rotation(x, matrix, output_dtype=torch.float32):
     if pad:
         x = F.pad(x, (0, pad))
     with torch.autocast(device_type=x.device.type, enabled=False):
+        if ascend.graph_enabled(x):
+            order = ascend.hadamard_order(size, x.device)
+            return ascend.chunk_operator(ascend.butterfly, x)(x, matrix[:, 0].contiguous(), order).to(output_dtype)
         blocks = x.reshape(-1, size).bfloat16()
         if x.is_cuda:
             rotated = torch.mm(blocks, matrix, out_dtype=output_dtype)
@@ -317,6 +358,10 @@ def _eden(x, seed):
     for start in range(0,rows,step):
         block = slice(start,start+step)
         group = x[block].reshape(-1,width//16,16)
+        if x.device.type == "npu":
+            c, scales[block] = ascend.chunk_operator(ascend.eden_estimate, x)(group)
+            codes[block] = c.reshape(-1, width)
+            continue
         initial = group.abs().amax(-1,keepdim=True)*(((17./16)*.93)/6.)
         base = (initial.view(torch.int32) & ~((1<<19)-1)).view(torch.float32)
         norm = group/base.clamp_min(1e-35)
@@ -326,12 +371,23 @@ def _eden(x, seed):
         scales[block] = (base*correction).bfloat16()
         codes[block] = c.reshape(-1,width)
 
+    return _finish_eden(codes, scales, seed, step)
+
+
+def _finish_eden(codes, scales, seed, step):
+    rows, width = codes.shape
+    device = codes.device
     tensor_scale = scales.amax()/256
-    noise = _scale_thresholds(seed,width//16,x.device)
-    rowsel = (torch.arange(rows,device=x.device)//32%2)
-    out = torch.empty_like(x,dtype=torch.bfloat16)
+    noise = _scale_thresholds(seed,width//16,device)
+    rowsel = (torch.arange(rows,device=device)//32%2)
+    out = torch.empty_like(codes,dtype=torch.bfloat16)
     for start in range(0,rows,step):
         block = slice(start,start+step)
+        if device.type == "npu":
+            out[block] = ascend.chunk_operator(ascend.eden_decode, codes)(
+                codes[block].reshape(-1, width//16, 16), scales[block], tensor_scale,
+                noise[rowsel[block]].unsqueeze(-1)).reshape(-1, width)
+            continue
         target = scales[block]/tensor_scale.clamp_min(1e-35)
         bits = target.view(torch.int32)
         mantissa_mask = (1<<20)-1
@@ -344,9 +400,26 @@ def _eden(x, seed):
 
 
 def _rotated_eden(x, matrix, seed):
-    from .rotation_cuda import supported, rotate
-    if supported(x, matrix.shape[0]):
-        return rotate(x, matrix, eden_seed=seed)
+    if ascend.graph_enabled(x):
+        size = matrix.size(0)
+        rows, cols = x.shape
+        width = math.ceil(cols / size) * size
+        codes = x.new_empty((rows, width), dtype=torch.int8)
+        scales = x.new_empty((rows, width // 16, 1), dtype=torch.float32)
+        order = ascend.hadamard_order(size, x.device)
+        first = matrix[:, 0].contiguous()
+        op = ascend.chunk_operator(ascend.rotated_estimate, x)
+        step = max(1, 2**20 // width)
+        for start in range(0, rows, step):
+            block = slice(start, start + step)
+            values = x[block] if width == cols else F.pad(x[block], (0, width-cols))
+            c, scales[block] = op(values, first, order)
+            codes[block] = c.flatten(1)
+        return _finish_eden(codes, scales, seed, step)
+    if x.is_cuda:
+        from .rotation_cuda import supported, rotate
+        if supported(x, matrix.shape[0]):
+            return rotate(x, matrix, eden_seed=seed)
     return _eden(_apply_rotation(x, matrix), seed)
 
 
@@ -394,7 +467,7 @@ def te_backward(g, x, w, *, weight_t=None):
         weight_t = quantize(w.bfloat16().T, tile=16, metadata=False).value
     dx = gq @ weight_t.T
     from .acceleration import enabled
-    if enabled(g):
+    if enabled(g) or ascend.accelerated(g):
         matrix = _te_rotation(g.device)
         gt = quantize(_apply_rotation(g.T, matrix, torch.bfloat16), stochastic=True, metadata=False).value
         xt = quantize(_apply_rotation(x.T, matrix, torch.bfloat16), metadata=False).value
@@ -438,7 +511,7 @@ def _projection_weights(weight, recipe, tile, radius, use_packed, needs_master, 
             else:
                 projection, effective = fit_pairs(master, quantized, packed=True, peak=peak)
         else:
-            main, tail, effective = shared_weights(master, quantized)
+            main, tail, effective = shared_weights(master, quantized, peak=peak)
             projection, tail = torch.cat((main, tail), 1), None
     elif recipe == "dense_residual":
         tail = quantize((master.float() - projection.float()).bfloat16(), metadata=False).value
@@ -525,7 +598,7 @@ class _Linear(torch.autograd.Function):
             rng = torch.Generator(device='cpu').manual_seed(seed)
             signs = (torch.randint(0,2,(128,),generator=rng)*2-1).to(x.device, non_blocking=True)
             from .acceleration import enabled
-            matrix = _signed_rotation(signs) if enabled(g) else None
+            matrix = _signed_rotation(signs) if enabled(g) or ascend.accelerated(g) else None
             dx = _qii_product(g, w.T, signs, _key(seed,'g'), _key(seed,'w'), matrix)
             dw = _qii_product(g.T, x.T, signs, _key(seed,'gt'), _key(seed,'xt'), matrix)
             if aux:

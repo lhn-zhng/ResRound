@@ -3,6 +3,8 @@ import torch
 from torch.nn import functional as F
 from torch.utils._python_dispatch import TorchDispatchMode
 
+from ascend910b.ops import accelerated
+
 from .weight_cache import (capture_checkpoint_output, captures_checkpoint_output,
                            take_checkpoint_output)
 
@@ -23,7 +25,7 @@ class _ReplayMatmul(TorchDispatchMode):
 
 
 def bf16_linear(x, weight, bias, role):
-    if x.is_cuda and x.is_contiguous():
+    if (x.is_cuda or accelerated(x)) and x.is_contiguous():
         cached = take_checkpoint_output(role)
         if cached is not None or captures_checkpoint_output(role):
             with _ReplayMatmul(role, cached):

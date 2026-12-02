@@ -27,7 +27,7 @@ def arguments():
     data = p.add_mutually_exclusive_group(required=True)
     data.add_argument("--data", type=Path, help="directory containing train.bin and val.bin")
     data.add_argument("--synthetic", action="store_true", help="diagnostics only")
-    p.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
+    p.add_argument("--device", choices=["cuda", "cpu", "npu"], default="cuda")
     p.add_argument("--steps", type=int, help="fixed total LR schedule and training horizon")
     p.add_argument("--stop-after", type=int, help="checkpoint at this step without changing the LR schedule")
     p.add_argument("--micro-batch", type=int, default=1)
@@ -45,6 +45,10 @@ def arguments():
     p.add_argument("--seed", type=int)
     p.add_argument("--resume", action="store_true", help="resume most recent completed checkpoint")
     p.add_argument("--init-hf", type=Path, help="local Llama-2 7B HF weights, for continued pretraining")
+    p.add_argument("--benchmark-only", action="store_true",
+                   help="record training steps in a fresh timing directory, without checkpoint or validation I/O")
+    p.add_argument("--benchmark-frozen-tetra", action="store_true",
+                   help="time the frozen mixed-channel layout using a fixed diagnostic permutation")
     p.add_argument("--save-every", type=int, default=200)
     p.add_argument("--eval-every", type=int, default=100)
     p.add_argument("--eval-batches", type=int, default=2, help="fixed local microbatches per rank at each evaluation")
@@ -102,13 +106,15 @@ class OverlapGradients:
     def _grad_ready(self, param):
         if not self.active:
             return
-        self.ready[param] = torch.cuda.current_stream(param.device) if param.is_cuda else None
+        runtime = getattr(torch, param.device.type, None)
+        stream = runtime.current_stream(param.device) if param.device.type in ("cuda", "npu") else None
+        self.ready[param] = stream
         # Branches in backward may finish in different orders on different
         # ranks. Do not submit a collective until its fixed slot is ready.
         while self.next_index < len(self.params) and self.params[self.next_index] in self.ready:
             p = self.params[self.next_index]
             stream = self.ready.pop(p)
-            with torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext():
+            with runtime.stream(stream) if stream is not None else contextlib.nullcontext():
                 p.grad.div_(self.world)
                 self.works.append(dist.all_reduce(p.grad, async_op=True))
             self.next_index += 1
@@ -154,8 +160,8 @@ def save(root, net, optimizer, rank, world, device, step, signature):
     barrier()
     local_opt = optimizer.optim if world > 1 else optimizer
     payload = dict(optimizer=local_opt.state_dict(), cpu_rng=torch.get_rng_state())
-    if device.type == "cuda":
-        payload["cuda_rng"] = torch.cuda.get_rng_state(device)
+    if device.type in ("cuda", "npu"):
+        payload[device.type + "_rng"] = getattr(torch, device.type).get_rng_state(device)
     torch.save(payload, pending / f"rank-{rank:04d}.pt")
     barrier()
     if rank == 0:
@@ -168,6 +174,10 @@ def save(root, net, optimizer, rank, world, device, step, signature):
 
 def run():
     args = arguments()
+    if args.benchmark_frozen_tetra and (not args.benchmark_only or args.recipe != "tetrajet_v2"):
+        raise ValueError("--benchmark-frozen-tetra requires a TetraJet benchmark")
+    if args.benchmark_only and args.resume:
+        raise ValueError("Use a fresh output directory for a benchmark")
     if min(args.replay_output_cache_mib, args.replay_qkv_cache_mib) < 0:
         raise ValueError("Checkpoint output cache budgets must be nonnegative")
     if args.weight_cache_mib < 0:
@@ -178,16 +188,30 @@ def run():
     world = int(os.environ.get("WORLD_SIZE", "1"))
     rank = int(os.environ.get("RANK", "0"))
     local = int(os.environ.get("LOCAL_RANK", "0"))
-    device = torch.device("cuda", local) if args.device == "cuda" else torch.device("cpu")
+    if args.device == "npu":
+        import torch_npu
+        from ascend910b import RECIPES as npu_recipes
+        if args.recipe not in npu_recipes:
+            raise ValueError(f"910B recipes: {', '.join(npu_recipes)}")
+        if any(os.environ.get(key, default) not in ("0", "1")
+               for key, default in (("ASCEND_ACCEL", "1"), ("ASCEND_GRAPH", "0"))):
+            raise ValueError("ASCEND_ACCEL and ASCEND_GRAPH accept 0 or 1")
+    device = torch.device(args.device, local) if args.device != "cpu" else torch.device("cpu")
     if device.type == "cuda":
         torch.cuda.set_device(device)
         if not torch.cuda.is_bf16_supported():
             raise RuntimeError("BF16 hardware required")
+    elif device.type == "npu":
+        torch.npu.set_device(device)
+        # Keep FP32 rotations/reductions at the precision of the source recipe.
+        torch.npu.matmul.allow_hf32 = False
     else:
         torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", "1")))
     if world > 1:
         if device.type == "cuda":
             dist.init_process_group("nccl", device_id=device)
+        elif device.type == "npu":
+            dist.init_process_group("hccl")
         else:
             dist.init_process_group("gloo")
     cfg = CONFIGS[args.model]
@@ -210,6 +234,9 @@ def run():
     signature = dict(model=args.model, recipe=args.recipe, seed=seed, steps=steps, batch=batch, micro=args.micro_batch,
                      world=world, data=fingerprint(args.data),
                      recompute=not args.no_recompute and args.recompute_layers != 0, eval_batches=args.eval_batches)
+    if device.type == "npu":
+        signature.update(device_type="npu", ascend_accel=os.environ.get("ASCEND_ACCEL", "1"),
+                         ascend_graph=os.environ.get("ASCEND_GRAPH", "0"))
     if args.recompute_layers is not None:
         if not 0 <= args.recompute_layers <= cfg.layers:
             raise ValueError(f"--recompute-layers must be between 0 and {cfg.layers}")
@@ -256,6 +283,16 @@ def run():
             raise ValueError("--init-hf is for the matching Llama-2 7B architecture")
         from .hf_weights import initialize
         initialize(net, args.init_hf)
+    if args.benchmark_frozen_tetra:
+        from .recipes.tetrajet import TetraLinear
+        generator = torch.Generator(device="cpu").manual_seed(seed)
+        for layer in net.modules():
+            if isinstance(layer, TetraLinear):
+                order = torch.randperm(layer.in_features, generator=generator)
+                layer.channel_order.copy_(order)
+                layer._ranking_phase = 2
+                layer.phase.fill_(2)
+        signature["benchmark_tetra_layout"] = "synthetic_frozen_permutation"
     restored = None
     start = 0
     if args.resume:
@@ -270,17 +307,20 @@ def run():
     if world > 1 and not use_ddp:
         broadcast_model(net)
     overlap = OverlapGradients(net, world) if world > 1 and args.grad_sync == "overlap" else None
-    wrapped = DDP(net, device_ids=[local] if device.type == "cuda" else None,
+    wrapped = DDP(net, device_ids=[local] if device.type in ("cuda", "npu") else None,
                   gradient_as_bucket_view=True, broadcast_buffers=False) if use_ddp else net
     groups = [{"params": [p for p in net.parameters() if p.ndim > 1], "weight_decay": .1},
               {"params": [p for p in net.parameters() if p.ndim <= 1], "weight_decay": 0.}]
     options = dict(lr=3e-4, betas=(.9, .95), eps=1e-8, foreach=False)
     from .optimizer import adamw_class
     optimizer_class = adamw_class(net.embedding.weight)
+    from ascend910b.ops import accelerated
+    if accelerated(net.embedding.weight):
+        options["foreach"] = True
     if world > 1:
         from torch.distributed.optim import ZeroRedundancyOptimizer
         # Broadcast one contiguous weight shard per owner in the non-DDP modes.
-        shard_views = optimizer_class is not torch.optim.AdamW and not use_ddp
+        shard_views = (optimizer_class is not torch.optim.AdamW or accelerated(net.embedding.weight)) and not use_ddp
         optimizer = ZeroRedundancyOptimizer(groups, optimizer_class=optimizer_class,
                                             parameters_as_bucket_view=shard_views, **options)
     else:
@@ -289,8 +329,8 @@ def run():
         state = torch.load(restored / f"rank-{rank:04d}.pt", map_location="cpu", weights_only=True)
         (optimizer.optim if world > 1 else optimizer).load_state_dict(state["optimizer"])
         torch.set_rng_state(state["cpu_rng"])
-        if device.type == "cuda":
-            torch.cuda.set_rng_state(state["cuda_rng"], device)
+        if device.type in ("cuda", "npu"):
+            getattr(torch, device.type).set_rng_state(state[device.type + "_rng"], device)
         del state
     from .recipes.core import set_rounding_counter
     set_rounding_counter(start * accum * cfg.layers * 4)
@@ -303,6 +343,8 @@ def run():
     from .recipes.acceleration import enabled
     kernel_mode = "bf16" if args.recipe == "bf16" else (
         "fused_available" if enabled(net.embedding.weight) else "torch_reference")
+    if device.type == "npu":
+        kernel_mode = "npu_bf16" if args.recipe == "bf16" else "npu_software_qdq"
     record(dict(event="start", backend="bf16_matmul_qdq", quantization_kernels=kernel_mode,
                 rank_count=world, device=str(device), weight_cache_mib=args.weight_cache_mib,
                 replay_output_cache_mib=args.replay_output_cache_mib,
@@ -314,6 +356,8 @@ def run():
     warmup = max(1, int(steps * (.1 if cfg.gpt2 else .01)))
     minimum = 3e-5 if args.model in ("345m", "1p24b") else 1.5e-5
     for step in range(start + 1, end + 1):
+        if device.type == "npu":
+            torch.npu.synchronize(device)
         tick = time.monotonic()
         lr = 3e-4 * step / warmup if step <= warmup else minimum + .5 * (3e-4 - minimum) * (
             1 + math.cos(math.pi * (step - warmup) / max(1, steps - warmup)))
@@ -347,10 +391,20 @@ def run():
         if world > 1:
             dist.all_reduce(loss_sum)
         val = float(loss_sum.item() / world)
+        if device.type == "npu":
+            torch.npu.synchronize(device)
         elapsed = time.monotonic() - tick
+        peak = getattr(torch, device.type).max_memory_allocated(device) if device.type in ("cuda", "npu") else 0
+        if world > 1 and device.type == "npu":
+            maxima = torch.tensor([elapsed, peak / 2**20], dtype=torch.float32, device=device)
+            dist.all_reduce(maxima, op=dist.ReduceOp.MAX)
+            elapsed, peak_mib = maxima.tolist()
+            peak = round(peak_mib * 2**20)
         record(dict(event="train", step=step, tokens=step * batch * cfg.context, loss=val,
-                    lr=lr, tokens_per_second=batch * cfg.context / elapsed,
-                    peak_bytes=torch.cuda.max_memory_allocated(device) if device.type == "cuda" else 0))
+                    lr=lr, step_seconds=elapsed, tokens_per_second=batch * cfg.context / elapsed,
+                    peak_bytes=peak))
+        if args.benchmark_only:
+            continue
         if step % args.eval_every == 0 or step == end:
             # Validation uses each BF16 projection once. Reclaim the completed
             # step's gradients and avoid retaining a cast of every weight.
