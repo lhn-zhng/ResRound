@@ -378,7 +378,9 @@ def _finish_eden(codes, scales, seed, step):
     rows, width = codes.shape
     device = codes.device
     tensor_scale = scales.amax()/256
-    noise = _scale_thresholds(seed,width//16,device)
+    groups = width // 16
+    noise = (ascend.eden_thresholds(seed, groups, device) if groups >= 128 and ascend.accelerated(codes)
+             else _scale_thresholds(seed, groups, device))
     rowsel = (torch.arange(rows,device=device)//32%2)
     out = torch.empty_like(codes,dtype=torch.bfloat16)
     for start in range(0,rows,step):
@@ -464,7 +466,11 @@ def te_backward(g, x, w, *, weight_t=None):
     x = x.reshape(-1, x.shape[-1]).bfloat16()
     gq = quantize(g, stochastic=True, metadata=False).value
     if weight_t is None:
-        weight_t = quantize(w.bfloat16().T, tile=16, metadata=False).value
+        if ascend.accelerated(w):
+            # Max and deterministic element rounding in square tiles commute with transpose.
+            weight_t = quantize(w.bfloat16(), tile=16, metadata=False).value.T
+        else:
+            weight_t = quantize(w.bfloat16().T, tile=16, metadata=False).value
     dx = gq @ weight_t.T
     from .acceleration import enabled
     if enabled(g) or ascend.accelerated(g):
@@ -501,23 +507,30 @@ def _projection_weights(weight, recipe, tile, radius, use_packed, needs_master, 
     master = weight.bfloat16()
     shared = recipe == "shared_residual"
     peak = _absolute_max(master) if shared else None
-    quantized = quantize(master, tile=tile, radius=radius, amax=peak, metadata=shared, decode=not shared)
-    projection, tail, effective = quantized.value, None, None
-    if shared:
-        if use_packed:
+    tail = effective = None
+    if shared and ascend.accelerated(weight):
+        projection, effective = ascend.shared_projection(master, peak, replay_only)
+    else:
+        quantized = quantize(master, tile=tile, radius=radius, amax=peak, metadata=shared, decode=not shared)
+        projection = quantized.value
+        if shared and use_packed:
             from .pair_fit import fit_pairs
             if replay_only:
                 effective = fit_pairs(master, quantized, peak=peak, effective_only=True)
             else:
                 projection, effective = fit_pairs(master, quantized, packed=True, peak=peak)
-        else:
-            main, tail, effective = shared_weights(master, quantized, peak=peak)
-            projection, tail = torch.cat((main, tail), 1), None
-    elif recipe == "dense_residual":
-        tail = quantize((master.float() - projection.float()).bfloat16(), metadata=False).value
-        effective = (projection.float() + tail.float()).bfloat16()
+        elif shared:
+            main, short, effective = shared_weights(master, quantized, peak=peak)
+            projection = torch.cat((main, short), 1)
+        elif recipe == "dense_residual":
+            if ascend.accelerated(weight):
+                tail = quantize(master - projection, metadata=False).value
+                effective = projection + tail
+            else:
+                tail = quantize((master.float() - projection.float()).bfloat16(), metadata=False).value
+                effective = (projection.float() + tail.float()).bfloat16()
     weight_t = None
-    if recipe in ("nvfp4", "sar") and cache is not None:
+    if recipe in ("nvfp4", "sar") and cache is not None and not ascend.accelerated(weight):
         # The weights also use 16x16 scales on the transposed contraction.
         # This quantization is deterministic and independent of dY's SR.
         bytes_per_element = 4 if recipe == "nvfp4" else 6
@@ -544,6 +557,7 @@ class _Linear(torch.autograd.Function):
         ctx.input_shape = x.shape
         ctx.input_dtype = x.dtype
         ctx.weight_dtype = weight.dtype
+        ctx.forward_weight_ref = None
         if omit_output and te:
             ctx.save_for_backward(xf, weight)
             ctx.weight_t = None
@@ -566,6 +580,8 @@ class _Linear(torch.autograd.Function):
         elif te:
             ctx.save_for_backward(xf, weight)
             ctx.weight_t = ref(weight_t) if weight_t is not None else None
+            if ascend.accelerated(weight):
+                ctx.forward_weight_ref = ref(projection)
         else:
             ctx.save_for_backward(qx.value if quartet else xf, rounded)
         if omit_output:
@@ -592,7 +608,12 @@ class _Linear(torch.autograd.Function):
         x,w,*aux = ctx.saved_tensors
         g = grad.reshape(-1,grad.shape[-1]).bfloat16()
         if ctx.recipe in ('nvfp4','sar'):
-            dx,dw = te_backward(g,x,w, weight_t=None if ctx.weight_t is None else ctx.weight_t())
+            weight_t = None if ctx.weight_t is None else ctx.weight_t()
+            if ctx.forward_weight_ref is not None:
+                projection = ctx.forward_weight_ref()
+                if projection is not None:
+                    weight_t = projection.T
+            dx,dw = te_backward(g,x,w, weight_t=weight_t)
         else:
             seed = _next_quartet_seed()
             rng = torch.Generator(device='cpu').manual_seed(seed)

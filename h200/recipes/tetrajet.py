@@ -130,9 +130,13 @@ def _rotate(matrix, seed):
     return work.reshape_as(padded) * .25
 
 
+def _bf16_mm(a, b):
+    return torch.mm(a.bfloat16(), b.bfloat16().T)
+
+
 def _mm(a, b):
     # Native kernels accumulate into FP32. Hopper uses BF16 GEMM for speed.
-    return torch.mm(a.bfloat16(), b.bfloat16().T).float()
+    return _bf16_mm(a, b).float()
 
 
 def _tetra_weights(weight, dtype, low, high, layout):
@@ -214,16 +218,21 @@ class _TetraFunction(torch.autograd.Function):
                 return quantize(v, seed, rotate=True, dtype=torch.bfloat16)
             def mx(v):
                 return quantize(v, mx=True, dtype=torch.bfloat16)
+        elif ascend.accelerated(g):
+            rotated = ascend.tetra_rotated_bf16
+            mx = _mxfp8
         else:
             def rotated(v, seed):
                 return _qdq(_rotate(v, seed), seed)
             mx = _mxfp8
-        dx = _mm(rotated(g, sx), rotated(wq.T, sx))
-        dw4 = _mm(rotated(g.T, sw), rotated(x4.T, sw))
+        product = _bf16_mm if ascend.accelerated(g) else _mm
+
+        dx = product(rotated(g, sx), rotated(wq.T, sx))
+        dw4 = product(rotated(g.T, sw), rotated(x4.T, sw))
         if high.numel():
-            dw = torch.empty_like(wq, memory_format=torch.contiguous_format)
+            dw = wq.new_empty(wq.shape, dtype=dw4.dtype)
             dw[:, low] = dw4
-            dw[:, high] = _mm(mx(g.T), mx(x8.T))
+            dw[:, high] = product(mx(g.T), mx(x8.T))
         else:
             dw = dw4
         db = g.float().sum(0) if ctx.bias else None

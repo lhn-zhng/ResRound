@@ -98,7 +98,11 @@ def fit_chunk(weights, base_codes, scale):
     for delta in (0, -1, 1):
         level = levels((indices + delta).clamp(-7, 7))
         rounded = level * scale
-        err = torch.addcmul(values, level, scale, value=-1.)
+        if weights.device.type == "cpu":
+            # Some CPU addcmul kernels round the product before subtraction.
+            err = (values.double() - level.double() * scale.double()).float()
+        else:
+            err = torch.addcmul(values, level, scale, value=-1.)
         candidates.append((rounded.unbind(-1), err.unbind(-1)))
     best = torch.full_like(values[..., 0], torch.inf)
     left = right = offset = best
@@ -213,3 +217,88 @@ def block_quantize(group, global_scale, tile, inherited, noise):
         code = hi - 1 + (noise < (a - low) / (levels(hi) - low))
         code = torch.where(x < 0, -code, code)
     return code.to(torch.int8), scale
+
+
+def eden_thresholds(seed, groups, device):
+    """Generate all (CTA block, seed) Philox counters in parallel on the host."""
+    import numpy as np
+    blocks = np.arange((groups + 7) // 8, dtype=np.uint64)[:, None]
+    keys = np.array([seed % 2**64, (seed + 1) % 2**64], dtype=np.uint64)
+    mask = np.uint64(0xffffffff)
+    k0, k1 = keys & mask, keys >> 32
+    r0, l0 = blocks % 8, blocks // 8
+    r1 = l1 = np.zeros_like(blocks)
+    for _ in range(10):
+        a, b = r0 * np.uint64(0xd2511f53), r1 * np.uint64(0xcd9e8d57)
+        r0, l0, r1, l1 = (b >> 32) ^ l0 ^ k0, b & mask, (a >> 32) ^ l1 ^ k1, a & mask
+        k0, k1 = (k0 + 0x9e3779b9) & mask, (k1 + 0xbb67ae85) & mask
+    words = np.stack((r0, l0, r1, l1), axis=-1).reshape(-1)[:groups]
+    rows = np.stack((words & 0xffff, words >> 16)).astype(np.int32) << 4
+    return torch.from_numpy(rows).to(device)
+
+
+def _tetra_rotated_chunk(groups, signs, noise):
+    work = groups.float().reshape(-1, 16) * signs
+    for span in (1, 2, 4, 8):
+        left, right = work.reshape(-1, 2, span).unbind(1)
+        work = torch.stack((left + right, left - right), 1).reshape(-1, 16)
+    value, _, _ = tetra_chunk(work.reshape_as(groups) * .25, noise)
+    return value.bfloat16()
+
+
+def tetra_rotated_bf16(matrix, seed):
+    """Produce TetraJet's BF16 backward GEMM operand with bounded FP32 scratch."""
+    rows, cols = matrix.shape
+    rotated_cols = (cols + 15) // 16 * 16
+    padded_cols = (cols + 127) // 128 * 128
+    values = []
+    for lane in range(4):
+        h = ((seed ^ (lane * 7919)) * 2654435761) & 0xffffffff
+        bits = h ^ (h >> 16)
+        values.extend(1. - 2. * ((bits >> j) & 1) for j in range(4))
+    signs = matrix.new_tensor(values, dtype=torch.float32)
+    result = matrix.new_empty((rows, rotated_cols), dtype=torch.bfloat16)
+    step = max(1, 2**20 // padded_cols)
+    op = chunk_operator(_tetra_rotated_chunk, matrix)
+    for start in range(0, rows, step):
+        block = matrix[start:start+step]
+        if padded_cols != cols:
+            block = torch.nn.functional.pad(block, (0, padded_cols - cols))
+        groups = block.reshape(block.size(0), -1, 8, 16)
+        noise = tetra_noise(groups, seed + start * padded_cols * 0x9e3779b1)
+        result[start:start+step] = op(groups, signs, noise).flatten(1)[:, :rotated_cols]
+    return result
+
+
+def _shared_chunk(weight, global_scale, wide_global, effective_only):
+    rows, width = weight.shape
+    groups = weight.float().reshape(rows, -1, 16)
+    code, scale = row_search(groups, global_scale, wide_global, 3, False)
+    micro = e4m3_value(e4m3_code(scale / global_scale.clamp_min(1e-35)))
+    main, offset = fit_chunk(weight, code, micro * wide_global)
+    main = main.bfloat16()
+    residual = (offset.bfloat16() * 2).float().reshape(rows, -1, 16)
+    tail_code, tail_scale = block_quantize(residual, wide_global, 1, True, None)
+    tail = (levels(tail_code) * tail_scale).bfloat16().reshape(rows, width // 2)
+    effective = (main.float().reshape(rows, -1, 2) + .5 * tail.float().unsqueeze(-1)).reshape_as(main).bfloat16()
+    return (None if effective_only else torch.cat((main, tail), dim=1)), effective
+
+
+def shared_projection(weight, peak, effective_only):
+    """Write the packed GEMM and backward weights without full-size fit intermediates."""
+    rows, width = weight.shape
+    if width % 32:
+        raise ValueError("Shared residual requires a contraction width divisible by 32")
+    global_scale = peak / peak.new_tensor(2688.)
+    wide_global = peak * (1. / 2688.)
+    packed = None if effective_only else weight.new_empty((rows, width + width // 2), dtype=torch.bfloat16)
+    effective = torch.empty_like(weight, dtype=torch.bfloat16)
+    op = chunk_operator(_shared_chunk, weight)
+    step = max(1, 2**19 // width)
+    for start in range(0, rows, step):
+        block = slice(start, start + step)
+        part, rounded = op(weight[block], global_scale, wide_global, effective_only)
+        effective[block] = rounded
+        if packed is not None:
+            packed[block] = part
+    return packed, effective

@@ -27,7 +27,7 @@ python3 -m ascend910b.check --device npu
 OUT=/work/runs/910b-smoke NPUS_PER_NODE=1 bash ascend910b/smoke.sh
 ```
 
-设备检查覆盖 E4M3 边界、量化代码、尺度搜索、共享残差拟合、TetraJet 随机舍入、Hadamard 与 EDEN，还会比较 Blackwell 固定张量的前反向结果以及融合 SwiGLU、因果注意力的输出和梯度。smoke 训练会对八种方法逐一保存和恢复。首次 8 卡 HCCL 验收把 NPUS_PER_NODE 改为 8、OUT 改成新目录。
+设备检查覆盖 E4M3 边界、量化代码、尺度搜索、共享残差拟合、TetraJet 随机舍入、Hadamard 与 EDEN，还会比较 Blackwell 固定张量的前反向结果以及融合 SwiGLU、因果注意力和交叉熵的输出与梯度。smoke 训练会对八种方法逐一保存和恢复。首次 8 卡 HCCL 验收把 NPUS_PER_NODE 改为 8、OUT 改成新目录。
 
 ## 用真实样本跑训练入口
 
@@ -47,6 +47,11 @@ NPUS_PER_NODE=1 bash ascend910b/launch.sh --model 345m --recipe shared_residual 
 | --- | --- |
 | 八种方法的注意力 | 默认调用 torch_npu 的因果融合注意力，复用设备上的因果掩码，按训练配置传递 dropout。Llama 的 MLP 使用融合 SwiGLU。 |
 | 重复量化与配对拟合 | 复用同一优化器步内的确定性权重，跨微批、激活重计算共享。缓存按权重版本校验，步尾清空。默认上限 512 MiB/卡，可用 `--weight-cache-mib` 改大小。共享残差的九种配对复用左右各三组候选值。 |
+| 两权重共享残差 | 每次在一个行块内完成尺度搜索、九种配对拟合和尾部量化。FC2 重放遇到缓存未命中时只生成反向需要的等效权重。7B 的 FC2 权重形状为 4096 × 11008，由此省去一份 129 MiB 的 BF16 拼接矩阵。这个数值按张量尺寸计算，整步峰值看测速日志。 |
+| 基础 NVFP4 与 SAR | 16 × 16 的权重量化在转置前后等价。若前向权重仍在缓存，反向直接读取其转置视图，在该层少做一次整张权重量化。缓存未命中时按原布局重新量化。 |
+| 全宽残差 | 直接用 BF16 做权重残差的减法和等效权重的加法，避免在这两步把整张 BF16 权重转换为 FP32。 |
+| TetraJet-v2 | 反向按行块完成符号旋转、分组随机量化并直接写出 BF16 GEMM 输入。每块最多处理约 104 万个元素，适用于初始阶段与混合通道冻结阶段。 |
+| 训练交叉熵 | 八种方法的训练 token 均有有效标签。每微批至多 20 万个 token 时使用 Ascend 融合交叉熵，logits 和损失按 FP32 计算。设备验收比较 512、32000 和 50304 三个词表大小的 loss 和梯度。[昇腾接口](https://www.hiascend.com/document/detail/en/Pytorch/2610/apiref/customapi/docs/en/custom_APIs/torch_npu/torch_npu-npu_cross_entropy_loss.md) |
 | 重计算 | 对符合条件的无 dropout 低比特模型，跳过反向重放中没有消费者的 FC2 输出投影。可通过 `--recompute-layers` 调整重计算层数，或分别设置 `--replay-output-cache-mib` 与 `--replay-qkv-cache-mib` 保留一部分投影输出。 |
 | 参数更新与多卡通信 | 加速模式使用 foreach AdamW。DDP 在梯度累积的前几个微批跳过同步，默认使用梯度桶视图。另有 `--grad-sync inplace` 和 `overlap`，供目标集群测试通信和显存差异。 |
 | FP4 尺度和反向 | 910B 以 FP32/整数实现 E4M3 及相邻尺度搜索。可选 TorchAir 图覆盖行/块量化、配对拟合、TetraJet 的分组量化和 EDEN。在图模式下，RHT16/128 分解为 4/7 级蝶形加减，Quartet 族按块连接旋转和 EDEN 首遍估计，省去完整 FP32 旋转矩阵结果的写回。 |
@@ -66,4 +71,6 @@ NPUS_PER_NODE=8 python3 -m ascend910b.bench --model 345m --global-batch 32 \
 
 ## 交付前验证
 
-本地 CPU 检查跑通八种方法的前向、反向、更新、验证、保存及恢复。三步连续运行与一步后恢复再跑两步的训练和验证 loss 逐点相同。两层、两微批的小模型中，配对拟合调用从 32 次降到 8 次；在缓存容纳测试权重时，八种方法开启缓存与重放优化前后的参数梯度逐元素一致。单独对照了 E4M3 中点、随机舍入、配对结果、旋转及 EDEN，并通过已有 Blackwell 固定张量的 CPU 数值回归。同版本 PyTorch 2.7.1 CPU 上通过数值检查和 11 项回归测试。另在两个 CPU rank 上执行了 DDP、inplace、overlap 三种同步模式的整步训练和验证。设备端的 CANN 编译、八卡 HCCL、显存上限和真实整步速度待公司 910B 现场测定。
+本地 CPU 检查跑通八种方法的前向、反向、更新、验证、保存及恢复。三步连续运行与一步后恢复再跑两步的训练和验证 loss 逐点相同。两层、两微批的小模型中，配对拟合调用从 32 次降到 8 次；在缓存容纳测试权重时，八种方法开启缓存与重放优化前后的参数梯度逐元素一致。单独对照了 E4M3 中点、随机舍入、配对结果、旋转及 EDEN，并通过已有 Blackwell 固定张量的 CPU 数值回归。使用 PyTorch 2.7.1 和 NumPy 1.26.4 在 CPU 上通过数值检查和 13 项回归测试。新对照包含跨块、补齐、全零输入、缓存命中和未命中，以及冻结后的 TetraJet 混合通道梯度。共享残差和 TetraJet 的新行块函数也通过 PyTorch Dynamo 整图捕获。另在两个 CPU rank 上执行了 DDP、inplace、overlap 三种同步模式的整步训练和验证。设备端的 CANN 编译、八卡 HCCL、显存上限和真实整步速度待公司 910B 现场测定。
+
+在本机单独测量 Quartet 系列反向用于生成 EDEN 随机阈值的主机函数，CPU 目标、相同种子，每批调用 100 次，共 9 批，取中位数。22,016 通道（1,376 组）由 1,134.3 微秒降至 109.2 微秒，11,008 通道（688 组）由 571.0 微秒降至 99.8 微秒。此项只计主机生成，卡上数据传输和整步训练耗时由现场基准记录。

@@ -9,11 +9,41 @@ from torch.nn import functional as F
 
 from . import RECIPES
 from h200.model import CONFIGS, LanguageModel
+from h200.recipes import core, tetrajet
 from h200.recipes.core import set_rounding_counter
 from h200.recipes.weight_cache import weight_cache
 
 
 class ReplayTests(unittest.TestCase):
+    def test_tile_weight_reuse(self):
+        torch.set_num_threads(1)
+        for recipe in ("sar", "nvfp4"):
+            for budget, expected in ((8, 1), (0, 2)):
+                with self.subTest(recipe=recipe, budget=budget), ExitStack() as ctx:
+                    ctx.enter_context(patch("h200.recipes.core.ascend.accelerated", return_value=True))
+                    ctx.enter_context(patch("h200.recipes.weight_cache.accelerated", return_value=True))
+                    count = ctx.enter_context(patch.object(core, "quantize", wraps=core.quantize))
+                    ctx.enter_context(weight_cache(budget))
+                    x = torch.randn(32, 128, requires_grad=True)
+                    w = torch.randn(128, 128, requires_grad=True)
+                    core.linear(x, w, None, recipe, "fc1").sum().backward()
+                    self.assertEqual(sum(c.kwargs.get("tile") == 16 for c in count.call_args_list), expected)
+
+    def test_frozen_tetra_gradients(self):
+        torch.manual_seed(916)
+        layer = tetrajet.TetraLinear(256, 128)
+        layer.channel_order.copy_(torch.randperm(256))
+        layer._ranking_phase = 2
+        x = torch.randn(48, 256, dtype=torch.bfloat16, requires_grad=True)
+        grad = torch.randn(48, 128, dtype=torch.bfloat16)
+        def gradients():
+            torch.manual_seed(41)
+            return torch.autograd.grad(layer(x), (x, layer.weight, layer.bias), grad)
+        baseline = gradients()
+        with patch("h200.recipes.tetrajet.ascend.accelerated", return_value=True):
+            for fast, expected in zip(gradients(), baseline):
+                torch.testing.assert_close(fast, expected, rtol=0, atol=0)
+
     def test_all_recipes_preserve_updates(self):
         torch.set_num_threads(1)
         tokens = torch.arange(128).view(1, -1)

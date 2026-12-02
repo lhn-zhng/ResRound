@@ -15,6 +15,7 @@ import torch.distributed as dist
 from torch.nn import functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
 
+from ascend910b.ops import accelerated as ascend_accelerated
 from .model import CONFIGS, RECIPES, LanguageModel
 from .stream import Windows
 from .recipes.weight_cache import weight_cache
@@ -60,8 +61,14 @@ def arguments():
                    help="recompute attention in the first N of the checkpointed blocks (default: all)")
     return p.parse_args()
 
-def token_loss(logits, labels):
-    return F.cross_entropy(logits.flatten(0, 1).float(), labels.flatten())
+def token_loss(logits, labels, *, unmasked_training=False):
+    values, targets = logits.flatten(0, 1).float(), labels.flatten()
+    if unmasked_training and ascend_accelerated(logits) and 0 < targets.numel() <= 200_000:
+        import torch_npu
+        # Windows provides valid token IDs for all positions. Keep loss and log probabilities in FP32.
+        with torch.autocast("npu", enabled=False):
+            return torch_npu.npu_cross_entropy_loss(values, targets, reduction="mean")[0].reshape(())
+    return F.cross_entropy(values, targets)
 
 def barrier():
     if dist.is_initialized():
@@ -381,7 +388,7 @@ def run():
                     # Each BF16 projection is used once in the forward.
                     # AMP's cast cache would retain another copy of the model.
                     with torch.autocast(device.type, dtype=torch.bfloat16, cache_enabled=args.recipe != "bf16"):
-                        loss = token_loss(wrapped(x), y)
+                        loss = token_loss(wrapped(x), y, unmasked_training=True)
                     (loss / accum).backward()
                 loss_sum += loss.detach() / accum
         if world > 1 and args.grad_sync == "inplace":

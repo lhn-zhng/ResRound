@@ -70,11 +70,54 @@ def portable(device):
     torch.testing.assert_close(value.cpu().reshape_as(w), core._eden(w.float(), seed), rtol=0, atol=0)
 
 
+def check_projection_paths(device):
+    rng = torch.Generator().manual_seed(271)
+    for shape in ((37, 67), (64, 128)):
+        w = torch.randn(shape, generator=rng).T.bfloat16().to(device)
+        w[:3].zero_()
+        forward = core.quantize(w, tile=16, metadata=False).value
+        backward = core.quantize(w.T, tile=16, metadata=False).value
+        torch.testing.assert_close(forward.T, backward, rtol=0, atol=0)
+        tail = core.quantize((w.float() - forward.float()).bfloat16(), metadata=False).value
+        torch.testing.assert_close(w - forward, (w.float() - forward.float()).bfloat16(), rtol=0, atol=0)
+        torch.testing.assert_close(forward + tail, (forward.float() + tail.float()).bfloat16(), rtol=0, atol=0)
+    for source in (torch.zeros(3, 32), torch.randn(1024, 545, generator=rng).T):
+        w = source.bfloat16().to(device)
+        peak = w.abs().amax().float()
+        primary = core.quantize(w, radius=3, amax=peak)
+        main, tail, ref = core.shared_weights(w, primary, peak=peak)
+        packed, effective = ops.shared_projection(w, peak, False)
+        torch.testing.assert_close(packed, torch.cat((main, tail), 1), rtol=0, atol=0)
+        torch.testing.assert_close(effective, ref, rtol=0, atol=0)
+        packed, effective = ops.shared_projection(w, peak, True)
+        assert packed is None
+        torch.testing.assert_close(effective, ref, rtol=0, atol=0)
+    for nr, nc in ((17, 55), (1025, 1027)):
+        w = torch.randn(nc, nr, generator=rng).T
+        w[:2].zero_()
+        seed = 2**32 - 1
+        ref = tetrajet._qdq(tetrajet._rotate(w, seed), seed)
+        torch.testing.assert_close(ops.tetra_rotated_bf16(w.to(device), seed).cpu(), ref.bfloat16(), rtol=0, atol=0)
+    for seed in (1, 2**32 - 1, 2**63 - 1):
+        for groups in (127, 128, 688, 1376):
+            torch.testing.assert_close(ops.eden_thresholds(seed, groups, device),
+                                       core._scale_thresholds(seed, groups, device), rtol=0, atol=0)
+
+
 def hardware(device):
     import torch_npu
     from torch.nn import functional as F
     from h200.tests.test_core import assert_close_native, compare_native
     assert_close_native(compare_native(device))
+    for vocab in (512, 32000, 50304):
+        logits = torch.randn(32, vocab, device=device, requires_grad=True)
+        labels = torch.arange(32, device=device) * (vocab // 32)
+        got = torch_npu.npu_cross_entropy_loss(logits, labels, reduction="mean")[0].reshape(())
+        ref = F.cross_entropy(logits, labels)
+        torch.testing.assert_close(got, ref, rtol=2e-5, atol=1e-5)
+        dx, = torch.autograd.grad(got, logits)
+        expected, = torch.autograd.grad(ref, logits)
+        torch.testing.assert_close(dx, expected, rtol=2e-5, atol=1e-8)
     x = torch.randn(256, 512, device=device, dtype=torch.bfloat16, requires_grad=True)
     u, v = x.float().chunk(2, -1)
     ref = F.silu(u) * v
@@ -111,6 +154,7 @@ if __name__ == "__main__":
         print(torch.__version__, torch_npu.__version__, torch.npu.get_device_name(), flush=True)
         torch.npu.matmul.allow_hf32 = False
     portable(args.device)
+    check_projection_paths(args.device)
     if args.device == "npu":
         hardware(args.device)
     print(f"PASS {args.device}", flush=True)
