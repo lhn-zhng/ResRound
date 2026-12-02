@@ -4,7 +4,7 @@
 
 ## 带进内网的文件
 
-按宿主机 `uname -m` 选镜像。aarch64 带 `910b-arm64.oci.tar`，x86_64 带 `910b-amd64.oci.tar`。另带 `resround-910b-code.tar.gz`、`resround-smoke-data.tar.gz`、所选架构的 `SHA256SUMS-ARCH` 及 `wheels/` 下对应架构的 safetensors wheel。正式数据使用交接好的小端 uint32 的 train.bin 和 val.bin；完整语料、授权模型权重需另行上传。正式训练支持从零初始化，或为 7B 指定匹配的 Llama-2 本地权重目录。[数据来源与转换](../h200/DATA.zh-CN.md)
+直接传输成品时，按宿主机 `uname -m` 从交付目录选 arm64 或 amd64 子目录，整目录上传并进入该目录执行命令。aarch64 带 `910b-arm64.oci.tar`，x86_64 带 `910b-amd64.oci.tar`。另带 `resround-910b-code.tar.gz`、`resround-smoke-data.tar.gz`、所选架构的 `SHA256SUMS-ARCH` 及 `wheels/` 下对应架构的 safetensors wheel。正式数据使用交接好的小端 uint32 的 train.bin 和 val.bin；完整语料、授权模型权重需另行上传。正式训练支持从零初始化，或为 7B 指定匹配的 Llama-2 本地权重目录。[数据来源与转换](../h200/DATA.zh-CN.md)
 
 交付镜像来自官方 Triton-Ascend 镜像仓库，固定 910B、Ubuntu 24.04、Python 3.11、PyTorch 2.7.1、torch_npu 2.7.1.post8、CANN 9.1.0。宿主机使用现场已部署且与镜像兼容的 Ascend 驱动、固件及容器设备配置。每个 CPU 架构的上游 manifest digest 固定在 images.sh 中。[官方镜像版本表](https://github.com/triton-lang/triton-ascend/blob/main/docker/OVERVIEW.md) · [torch_npu 与 CANN 配套表](https://github.com/Ascend/pytorch/blob/master/COMPATIBILITY.md)
 
@@ -27,7 +27,7 @@ python3 -m ascend910b.check --device npu
 OUT=/work/runs/910b-smoke NPUS_PER_NODE=1 bash ascend910b/smoke.sh
 ```
 
-设备检查覆盖 E4M3 边界、量化代码、尺度搜索、共享残差拟合、TetraJet 随机舍入、Hadamard 与 EDEN，还会比较 Blackwell 固定张量的前反向结果以及因果融合注意力的输出和梯度。smoke 训练会对八种方法逐一保存和恢复。首次 8 卡 HCCL 验收把 NPUS_PER_NODE 改为 8、OUT 改成新目录。
+设备检查覆盖 E4M3 边界、量化代码、尺度搜索、共享残差拟合、TetraJet 随机舍入、Hadamard 与 EDEN，还会比较 Blackwell 固定张量的前反向结果以及融合 SwiGLU、因果注意力的输出和梯度。smoke 训练会对八种方法逐一保存和恢复。首次 8 卡 HCCL 验收把 NPUS_PER_NODE 改为 8、OUT 改成新目录。
 
 ## 用真实样本跑训练入口
 
@@ -66,4 +66,4 @@ NPUS_PER_NODE=8 python3 -m ascend910b.bench --model 345m --global-batch 32 \
 
 ## 交付前验证
 
-本地 CPU 检查跑通八种方法的前向、反向、更新、验证、保存及恢复。三步连续运行与一步后恢复再跑两步的训练和验证 loss 逐点相同。两层、两微批的小模型中，配对拟合调用从 32 次降到 8 次；在缓存容纳测试权重时，八种方法开启缓存与重放优化前后的参数梯度逐元素一致。单独对照了 E4M3 中点、随机舍入、配对结果、旋转及 EDEN，并通过已有 Blackwell 固定张量的 CPU 数值回归。设备端的 CANN 编译、八卡 HCCL、显存上限和真实整步速度待公司 910B 现场测定。
+本地 CPU 检查跑通八种方法的前向、反向、更新、验证、保存及恢复。三步连续运行与一步后恢复再跑两步的训练和验证 loss 逐点相同。两层、两微批的小模型中，配对拟合调用从 32 次降到 8 次；在缓存容纳测试权重时，八种方法开启缓存与重放优化前后的参数梯度逐元素一致。单独对照了 E4M3 中点、随机舍入、配对结果、旋转及 EDEN，并通过已有 Blackwell 固定张量的 CPU 数值回归。同版本 PyTorch 2.7.1 CPU 上通过数值检查和 11 项回归测试。另在两个 CPU rank 上执行了 DDP、inplace、overlap 三种同步模式的整步训练和验证。设备端的 CANN 编译、八卡 HCCL、显存上限和真实整步速度待公司 910B 现场测定。

@@ -71,8 +71,20 @@ def portable(device):
 
 
 def hardware(device):
+    import torch_npu
+    from torch.nn import functional as F
     from h200.tests.test_core import assert_close_native, compare_native
     assert_close_native(compare_native(device))
+    x = torch.randn(256, 512, device=device, dtype=torch.bfloat16, requires_grad=True)
+    u, v = x.float().chunk(2, -1)
+    ref = F.silu(u) * v
+    got = torch_npu.npu_swiglu(x, dim=-1)
+    grad = torch.randn_like(got)
+    dx, = torch.autograd.grad(got, x, grad)
+    expected_dx, = torch.autograd.grad(ref, x, grad.float())
+    for a, b in ((got, ref), (dx, expected_dx)):
+        if ((a.float()-b).norm() / b.float().norm()).item() > .02:
+            raise AssertionError("fused SwiGLU relative L2 exceeds .02")
     x = torch.randn(2, 128, 4, 32, device=device, dtype=torch.bfloat16)
     q, k, v = [x.detach().clone().requires_grad_() for _ in range(3)]
     upstream = torch.randn_like(x)

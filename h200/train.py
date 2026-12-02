@@ -183,7 +183,8 @@ def run():
     if args.weight_cache_mib < 0:
         raise ValueError("--weight-cache-mib must be nonnegative")
     if args.deterministic:
-        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+        if args.device == "cuda":
+            os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
         torch.use_deterministic_algorithms(True)
     world = int(os.environ.get("WORLD_SIZE", "1"))
     rank = int(os.environ.get("RANK", "0"))
@@ -343,14 +344,16 @@ def run():
     from .recipes.acceleration import enabled
     kernel_mode = "bf16" if args.recipe == "bf16" else (
         "fused_available" if enabled(net.embedding.weight) else "torch_reference")
+    platform_info = {}
     if device.type == "npu":
+        platform_info.update(torch_npu=str(torch_npu.__version__), npu_model=torch.npu.get_device_name(local))
         kernel_mode = "npu_bf16" if args.recipe == "bf16" else "npu_software_qdq"
     record(dict(event="start", backend="bf16_matmul_qdq", quantization_kernels=kernel_mode,
                 rank_count=world, device=str(device), weight_cache_mib=args.weight_cache_mib,
                 replay_output_cache_mib=args.replay_output_cache_mib,
                 replay_qkv_cache_mib=args.replay_qkv_cache_mib,
                 torch=str(torch.__version__), parameters=sum(p.numel() for p in net.parameters()),
-                start=start, **signature))
+                start=start, **platform_info, **signature))
     if start >= end:
         return
     warmup = max(1, int(steps * (.1 if cfg.gpt2 else .01)))
