@@ -9,6 +9,10 @@ def accelerated(x):
     return x.device.type == "npu" and os.environ.get("ASCEND_ACCEL", "1") == "1"
 
 
+def replay_optimized(x):
+    return accelerated(x) and os.environ.get("ASCEND_REPLAY_OPT", "1") == "1"
+
+
 def e4m3_code(magnitude):
     # Round FP32 to nearest-even, saturating at E4M3FN's last finite code.
     x = magnitude.float().clamp(0, 448).contiguous()
@@ -67,17 +71,20 @@ def codes(x):
     return torch.where(x < 0, -c, c)
 
 
-def row_search(group, scale_global, refit_global, radius, protect_zero):
+def row_search(group, scale_global, refit_global, radius, protect_zero, *, record=False):
     """Pure tensor subgraph shared by row-16 weight and activation searches."""
     peak = group.abs().amax(-1, keepdim=True)
     base = e4m3_code(peak / (6 * scale_global.clamp_min(1e-35)))
+    if record:
+        winner = base + 128  # The initial code uses a different FP32 global factor.
     scale = e4m3_value(base) * scale_global
     code = codes(group * scale.clamp_min(1e-35).reciprocal())
     target = torch.where(code != 0, group, 0.) if protect_zero else group
     best = (levels(code) * scale - target).square().sum(-1, keepdim=True)
     for offset in range(-radius, radius + 1):
         if offset:
-            micro = e4m3_value((base + offset).clamp(1, 126))
+            candidate_micro = (base + offset).clamp(1, 126)
+            micro = e4m3_value(candidate_micro)
             candidate = codes(target * (micro * refit_global).clamp_min(1e-35).reciprocal())
             candidate_scale = micro * scale_global
             cost = (levels(candidate) * candidate_scale - target).square().sum(-1, keepdim=True)
@@ -85,6 +92,10 @@ def row_search(group, scale_global, refit_global, radius, protect_zero):
             code = torch.where(take, candidate, code)
             scale = torch.where(take, candidate_scale, scale)
             best = torch.minimum(best, cost)
+            if record:
+                winner = torch.where(take, candidate_micro, winner)
+    if record:
+        return code.to(torch.int8), scale, winner.to(torch.uint8)
     return code.to(torch.int8), scale
 
 
@@ -270,21 +281,70 @@ def tetra_rotated_bf16(matrix, seed):
     return result
 
 
-def _shared_chunk(weight, global_scale, wide_global, effective_only):
+def _shared_from_primary(weight, code, scale, global_scale, wide_global, effective_only, forward_only=False):
     rows, width = weight.shape
-    groups = weight.float().reshape(rows, -1, 16)
-    code, scale = row_search(groups, global_scale, wide_global, 3, False)
     micro = e4m3_value(e4m3_code(scale / global_scale.clamp_min(1e-35)))
     main, offset = fit_chunk(weight, code, micro * wide_global)
     main = main.bfloat16()
     residual = (offset.bfloat16() * 2).float().reshape(rows, -1, 16)
     tail_code, tail_scale = block_quantize(residual, wide_global, 1, True, None)
     tail = (levels(tail_code) * tail_scale).bfloat16().reshape(rows, width // 2)
-    effective = (main.float().reshape(rows, -1, 2) + .5 * tail.float().unsqueeze(-1)).reshape_as(main).bfloat16()
+    effective = None if forward_only else (
+        main.float().reshape(rows, -1, 2) + .5 * tail.float().unsqueeze(-1)).reshape_as(main).bfloat16()
     return (None if effective_only else torch.cat((main, tail), dim=1)), effective
 
 
-def shared_projection(weight, peak, effective_only):
+def _shared_chunk(weight, global_scale, wide_global, effective_only, forward_only=False):
+    groups = weight.float().reshape(weight.size(0), -1, 16)
+    code, scale = row_search(groups, global_scale, wide_global, 3, False)
+    return _shared_from_primary(weight, code, scale, global_scale, wide_global, effective_only, forward_only)
+
+
+def _planned_chunk(weight, plan, global_scale, refit_global, shared, effective_only, forward_only=False):
+    groups = weight.float().reshape(weight.size(0), -1, 16)
+    if plan is None:
+        code, scale, recorded = row_search(groups, global_scale, refit_global, 3, False, record=True)
+    else:
+        encoded = plan.int()
+        micro = e4m3_value(encoded & 127)
+        scale = micro * global_scale
+        divisor = torch.where(encoded >= 128, scale, micro * refit_global)
+        code = codes(groups * divisor.clamp_min(1e-35).reciprocal()).to(torch.int8)
+        recorded = None
+    if shared:
+        primary, effective = _shared_from_primary(weight, code, scale, global_scale, refit_global, effective_only, forward_only)
+    else:
+        primary = (levels(code) * scale).reshape_as(weight).bfloat16()
+        effective = None
+    return primary, effective, recorded
+
+
+def planned_projection(weight, peak, plan, shared, effective_only, forward_only=False):
+    """Record or replay the winning scale for every group; the master is version-checked by the caller."""
+    rows, width = weight.shape
+    global_scale = peak / peak.new_tensor(2688.)
+    refit_global = peak * (1. / 2688.)
+    encoded = (weight.new_empty((rows, width // 16, 1), dtype=torch.uint8)
+               if plan is None else None)
+    packed_width = width + width // 2 if shared else width
+    primary = None if shared and effective_only else weight.new_empty((rows, packed_width), dtype=torch.bfloat16)
+    effective = torch.empty_like(weight, dtype=torch.bfloat16) if shared and not forward_only else None
+    step = max(1, (2**19 if shared else 2**20) // width)
+    op = chunk_operator(_planned_chunk, weight)
+    for start in range(0, rows, step):
+        block = slice(start, start + step)
+        part, rounded, new_codes = op(weight[block], None if plan is None else plan[block],
+                                      global_scale, refit_global, shared, effective_only, forward_only)
+        if primary is not None:
+            primary[block] = part
+        if effective is not None:
+            effective[block] = rounded
+        if encoded is not None:
+            encoded[block] = new_codes
+    return primary, effective, encoded
+
+
+def shared_projection(weight, peak, effective_only, forward_only=False):
     """Write the packed GEMM and backward weights without full-size fit intermediates."""
     rows, width = weight.shape
     if width % 32:
@@ -292,13 +352,60 @@ def shared_projection(weight, peak, effective_only):
     global_scale = peak / peak.new_tensor(2688.)
     wide_global = peak * (1. / 2688.)
     packed = None if effective_only else weight.new_empty((rows, width + width // 2), dtype=torch.bfloat16)
-    effective = torch.empty_like(weight, dtype=torch.bfloat16)
+    effective = None if forward_only else torch.empty_like(weight, dtype=torch.bfloat16)
     op = chunk_operator(_shared_chunk, weight)
     step = max(1, 2**19 // width)
     for start in range(0, rows, step):
         block = slice(start, start + step)
-        part, rounded = op(weight[block], global_scale, wide_global, effective_only)
-        effective[block] = rounded
+        part, rounded = op(weight[block], global_scale, wide_global, effective_only, forward_only)
+        if effective is not None:
+            effective[block] = rounded
         if packed is not None:
             packed[block] = part
     return packed, effective
+
+
+def _tile_weight_chunk(weight, global_scale, stored):
+    blocks = weight.float().reshape(weight.size(0) // 16, 16, weight.size(1) // 16, 16)
+    if stored is None:
+        peak = blocks.abs().amax(-1).amax(1)
+        stored = e4m3_code(peak / (6 * global_scale.clamp_min(1e-35))).to(torch.uint8)
+    scale = e4m3_value(stored)[:, None, :, None] * global_scale
+    rounded = levels(codes(blocks * scale.clamp_min(1e-35).reciprocal())) * scale
+    return rounded.reshape_as(weight).bfloat16(), stored
+
+
+def tiled_weight(weight, global_scale, plan):
+    rows, cols = weight.shape
+    step = max(16, (2**20 // cols // 16) * 16)
+    result = torch.empty_like(weight, dtype=torch.bfloat16)
+    recorded = weight.new_empty((rows // 16, cols // 16), dtype=torch.uint8) if plan is None else None
+    op = chunk_operator(_tile_weight_chunk, weight)
+    for start in range(0, rows, step):
+        block = slice(start, start + step)
+        tiles = slice(start // 16, (start + step) // 16)
+        value, micro = op(weight[block], global_scale, None if plan is None else plan[tiles])
+        result[block] = value
+        if recorded is not None:
+            recorded[tiles] = micro
+    return result, recorded
+
+def _mx_chunk(groups):
+    scale = (groups.abs().amax(-1, keepdim=True) / 448).clamp_min(2.0 ** -126).log2().ceil().exp2()
+    return (e4m3(groups / scale) * scale).bfloat16()
+
+
+def tetra_mx_bf16(matrix):
+    rows, cols = matrix.shape
+    padded = (cols + 31) // 32 * 32
+    step = max(1, 2**20 // padded)
+    # NPU E4M3 decoding materializes contiguous codes. The CPU reference preserves strides.
+    result = (torch.empty_like(matrix, dtype=torch.bfloat16) if matrix.device.type == "cpu" and padded == cols else
+              matrix.new_empty((rows, cols), dtype=torch.bfloat16))
+    op = chunk_operator(_mx_chunk, matrix)
+    for start in range(0, rows, step):
+        block = matrix[start:start+step].float()
+        if padded != cols:
+            block = torch.nn.functional.pad(block, (0, padded-cols))
+        result[start:start+step] = op(block.reshape(-1, padded // 32, 32)).flatten(1)[:, :cols]
+    return result

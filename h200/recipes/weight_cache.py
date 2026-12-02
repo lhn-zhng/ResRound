@@ -6,6 +6,7 @@ from ascend910b.ops import accelerated
 
 _active = ContextVar("projection_weight_cache", default=None)
 _terminal_replay = ContextVar("terminal_projection_replay", default=False)
+_defer_backward_weights = ContextVar("defer_backward_weights", default=False)
 _capture_output = ContextVar("capture_projection_output", default=None)
 _replay_output = ContextVar("replay_projection_output", default=None)
 
@@ -71,8 +72,12 @@ def weight_cache(max_mib):
     return _weight_cache(max_mib) if max_mib else nullcontext()
 
 
-def replays_terminal_projection():
-    return _terminal_replay.get()
+def defers_backward_weights():
+    return _defer_backward_weights.get()
+
+
+def replays_terminal_projection(role="fc2"):
+    return _terminal_replay.get() == role and role is not None
 
 
 class ProjectionReplayBudget:
@@ -111,23 +116,26 @@ def take_checkpoint_output(role):
     return None
 
 
-def checkpoint_context(recompute_context, *, omit_terminal_output=False, output_budgets=None):
+def checkpoint_context(recompute_context, *, omit_terminal_output=False, output_budgets=None, terminal_role="fc2",
+                       defer_backward_weights=False):
     cache = _active.get()
-    if cache is None and not omit_terminal_output and not output_budgets:
+    if cache is None and not omit_terminal_output and not output_budgets and not defer_backward_weights:
         return nullcontext(), recompute_context()
     slots = {role: _ProjectionOutput(budget) for role, budget in output_budgets.items()} if output_budgets else None
 
     @contextmanager
     def capture():
         token = _capture_output.set(slots)
+        weight_token = _defer_backward_weights.set(defer_backward_weights)
         try:
             yield
         finally:
             _capture_output.reset(token)
+            _defer_backward_weights.reset(weight_token)
 
     @contextmanager
     def replay():
-        token = _terminal_replay.set(omit_terminal_output)
+        token = _terminal_replay.set(terminal_role if omit_terminal_output else False)
         output_token = _replay_output.set(slots)
         try:
             with _activate(cache), recompute_context():
@@ -136,4 +144,4 @@ def checkpoint_context(recompute_context, *, omit_terminal_output=False, output_
             _replay_output.reset(output_token)
             _terminal_replay.reset(token)
 
-    return capture() if slots is not None else nullcontext(), replay()
+    return capture() if slots is not None or defer_backward_weights else nullcontext(), replay()

@@ -11,7 +11,7 @@ from torch.nn import functional as F
 
 from ascend910b import ops as ascend
 from .acceleration import enabled
-from .weight_cache import (active_weight_cache, capture_checkpoint_output, replays_terminal_projection,
+from .weight_cache import (active_weight_cache, capture_checkpoint_output, defers_backward_weights, replays_terminal_projection,
                            take_checkpoint_output)
 
 
@@ -65,13 +65,18 @@ def _qdq(matrix, seed=None, *, detail=False):
     result, scale_result, code_result = [], [], []
     # A 7B projection can have over 45M elements; bound int64 index temporaries.
     rows = max(1, 1048576 // max(128, math.ceil(n / 128) * 128))
+    store = (matrix.new_empty(matrix.shape, dtype=torch.float32)
+             if not detail and matrix.size(0) > rows and ascend.replay_optimized(matrix) else None)
     for start in range(0, matrix.size(0), rows):
         v = _pad_columns(matrix[start:start + rows].float(), 128)
         groups = v.reshape(v.size(0), -1, 8, 16)
-        if matrix.device.type == "npu":
+        if matrix.device.type == "npu" or store is not None:
             noise = None if seed is None else ascend.tetra_noise(groups, seed + start * v.size(1) * 0x9E3779B1)
             value, scale, index = ascend.chunk_operator(ascend.tetra_chunk, matrix)(groups, noise)
-            result.append(value.reshape_as(v)[:, :n])
+            if store is None:
+                result.append(value.reshape_as(v)[:, :n])
+            else:
+                store[start:start+rows] = value.reshape_as(v)[:, :n]
             if detail:
                 scale_result.append(scale.expand_as(groups).reshape_as(v)[:, :n])
                 code_result.append(index.reshape_as(v)[:, :n])
@@ -96,6 +101,8 @@ def _qdq(matrix, seed=None, *, detail=False):
         if detail:
             scale_result.append(scale.expand_as(groups).reshape_as(v)[:, :n])
             code_result.append(code_index.reshape_as(v)[:, :n].to(torch.uint8))
+    if store is not None:
+        return store
     value = result[0] if len(result) == 1 else torch.cat(result, dim=0)
     if detail:
         return value, torch.cat(scale_result), torch.cat(code_result)
@@ -139,7 +146,7 @@ def _mm(a, b):
     return _bf16_mm(a, b).float()
 
 
-def _tetra_weights(weight, dtype, low, high, layout):
+def _tetra_weights(weight, dtype, low, high, layout, *, backward_only=False):
     cache = active_weight_cache()
     key = ("tetrajet_v2", dtype, layout)
     if cache is not None:
@@ -159,6 +166,9 @@ def _tetra_weights(weight, dtype, low, high, layout):
         w4 = _qdq(source[:, low] if mixed else source)
         if mixed:
             w8 = _mxfp8(source[:, high])
+    if mixed and defers_backward_weights() and (cache is None or not cache.fits(weight, 6 * weight.numel())):
+        placeholder = weight.new_empty((), dtype=torch.float32).expand_as(weight)
+        return w4.bfloat16(), w8.bfloat16(), placeholder
     if mixed:
         # Backward rotates each input channel across output channels.
         # Assemble that layout directly so the rotation can read it in place.
@@ -170,6 +180,8 @@ def _tetra_weights(weight, dtype, low, high, layout):
         wq = w4
     # The decoded forward operands enter BF16 GEMMs. The decoded weights
     # retained for the backward rotation still need the original FP32 values.
+    if backward_only:
+        return None, None, wq
     result = w4.bfloat16(), None if w8 is None else w8.bfloat16(), wq
     if cache is not None:
         cache.put(weight, key, result)
@@ -188,7 +200,8 @@ class _TetraFunction(torch.autograd.Function):
         else:
             x4 = _qdq(flat[:, low] if mixed else flat)
             x8 = _mxfp8(flat[:, high]) if mixed else x.new_empty(0)
-        w4, w8, wq = _tetra_weights(weight, x.dtype, low, high, layout)
+        w4, w8, wq = _tetra_weights(weight, x.dtype, low, high, layout, backward_only=(
+            (omit_output or replayed_output is not None) and ascend.replay_optimized(weight)))
         ctx.save_for_backward(x4, wq, x8, low, high)
         # Match source draw order: seed_dw first, seed_dx second.
         ctx.seeds = torch.randint(0, 2**32, (2,), dtype=torch.int64, device="cpu").tolist()
@@ -220,7 +233,7 @@ class _TetraFunction(torch.autograd.Function):
                 return quantize(v, mx=True, dtype=torch.bfloat16)
         elif ascend.accelerated(g):
             rotated = ascend.tetra_rotated_bf16
-            mx = _mxfp8
+            mx = ascend.tetra_mx_bf16 if ascend.replay_optimized(g) else _mxfp8
         else:
             def rotated(v, seed):
                 return _qdq(_rotate(v, seed), seed)
@@ -288,7 +301,7 @@ class TetraLinear(nn.Linear):
         replayed = take_checkpoint_output(self.role) if self.role in ("fc1", "qkv") else None
         out = _TetraFunction.apply(x.to(dtype), self.weight,
                                    self.bias.to(dtype) if self.bias is not None else None, low, high, layout,
-                                   self.role == "fc2" and replays_terminal_projection(), replayed)
+                                   replays_terminal_projection(self.role), replayed)
         if self.role in ("fc1", "qkv") and replayed is None:
             capture_checkpoint_output(self.role, out)
         return out

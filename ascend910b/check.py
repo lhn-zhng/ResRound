@@ -1,5 +1,8 @@
 """Run numerical checks on CPU (portable kernels) or the target NPU (hardware and gradients)."""
 import argparse
+import copy
+import os
+from unittest.mock import patch
 
 import torch
 
@@ -81,6 +84,17 @@ def check_projection_paths(device):
         tail = core.quantize((w.float() - forward.float()).bfloat16(), metadata=False).value
         torch.testing.assert_close(w - forward, (w.float() - forward.float()).bfloat16(), rtol=0, atol=0)
         torch.testing.assert_close(forward + tail, (forward.float() + tail.float()).bfloat16(), rtol=0, atol=0)
+    for source in (torch.zeros(32, 16), torch.randn(256, 4112, generator=rng).T):
+        weight = source.to(device).bfloat16()
+        peak = weight.abs().amax().float()
+        scale = peak / peak.new_tensor(2688.)
+        ref = core.quantize(weight, tile=16, metadata=False).value
+        result, info = ops.tiled_weight(weight, scale, None)
+        assert info.numel() == weight.numel() // 256
+        torch.testing.assert_close(result, ref, rtol=0, atol=0)
+        result, info = ops.tiled_weight(weight, scale, info)
+        assert info is None
+        torch.testing.assert_close(result, ref, rtol=0, atol=0)
     for source in (torch.zeros(3, 32), torch.randn(1024, 545, generator=rng).T):
         w = source.bfloat16().to(device)
         peak = w.abs().amax().float()
@@ -92,16 +106,73 @@ def check_projection_paths(device):
         packed, effective = ops.shared_projection(w, peak, True)
         assert packed is None
         torch.testing.assert_close(effective, ref, rtol=0, atol=0)
+        for shared in (False, True):
+            projection, effective, plan = ops.planned_projection(w, peak, None, shared, False)
+            want = torch.cat((main, tail), 1) if shared else primary.value
+            torch.testing.assert_close(projection, want, rtol=0, atol=0)
+            assert plan.numel() == w.numel() // 16 and plan.dtype == torch.uint8
+            forward, postponed, _ = ops.planned_projection(w, peak, plan, shared, False, True)
+            torch.testing.assert_close(forward, want, rtol=0, atol=0)
+            assert postponed is None
+            for only in (False, True):
+                projection, effective, recorded = ops.planned_projection(w, peak, plan, shared, only)
+                assert recorded is None
+                if shared:
+                    torch.testing.assert_close(effective, ref, rtol=0, atol=0)
+                if only and shared:
+                    assert projection is None
+                else:
+                    torch.testing.assert_close(projection, want, rtol=0, atol=0)
     for nr, nc in ((17, 55), (1025, 1027)):
         w = torch.randn(nc, nr, generator=rng).T
         w[:2].zero_()
         seed = 2**32 - 1
+        torch.testing.assert_close(ops.tetra_mx_bf16(w.to(device)), tetrajet._mxfp8(w.to(device)).bfloat16(),
+                                   rtol=0, atol=0)
         ref = tetrajet._qdq(tetrajet._rotate(w, seed), seed)
         torch.testing.assert_close(ops.tetra_rotated_bf16(w.to(device), seed).cpu(), ref.bfloat16(), rtol=0, atol=0)
+    operand = torch.randn(1025, 1024, generator=rng).bfloat16().T.to(device)
+    signs = (torch.randint(0, 2, (128,), generator=rng) * 2 - 1).to(device)
+    basis = core._signed_rotation(signs)
+    ref = core._eden(core._apply_rotation(operand, basis), 5327)
+    with patch.object(ops, "replay_optimized", return_value=True):
+        result = core._rotated_eden(operand, basis, 5327)
+    torch.testing.assert_close(result, ref, rtol=0, atol=0)
     for seed in (1, 2**32 - 1, 2**63 - 1):
         for groups in (127, 128, 688, 1376):
             torch.testing.assert_close(ops.eden_thresholds(seed, groups, device),
                                        core._scale_thresholds(seed, groups, device), rtol=0, atol=0)
+
+
+def hardware_replay(device):
+    from h200.model import CONFIGS, LanguageModel
+    from h200.recipes.weight_cache import weight_cache
+    from . import RECIPES
+
+    tokens = torch.arange(128, device=device).reshape(1, -1)
+    for recipe in RECIPES:
+        torch.manual_seed(17)
+        previous = LanguageModel(CONFIGS["smoke"], recipe).to(device)
+        candidate = copy.deepcopy(previous)
+        candidate.projection_checkpoint_layers = 2
+        if recipe == "tetrajet_v2":
+            for net in (previous, candidate):
+                for module in net.modules():
+                    if isinstance(module, tetrajet.TetraLinear):
+                        module._ranking_phase = 2
+                        module.channel_order.copy_(module.channel_order.flip(0))
+        for version, net in (("0", previous), ("1", candidate)):
+            torch.manual_seed(83)
+            torch.npu.manual_seed(83)
+            core.set_rounding_counter(0)
+            with patch.dict(os.environ, ASCEND_REPLAY_OPT=version), weight_cache(8):
+                for _ in range(2):
+                    with torch.autocast("npu", dtype=torch.bfloat16):
+                        loss = net(tokens).float().square().mean()
+                    loss.backward()
+        for base, new in zip(previous.parameters(), candidate.parameters()):
+            torch.testing.assert_close(new.grad, base.grad, rtol=.002, atol=1e-7,
+                                       msg=lambda msg: f"{recipe} replay gradient: {msg}")
 
 
 def hardware(device):
@@ -157,4 +228,5 @@ if __name__ == "__main__":
     check_projection_paths(args.device)
     if args.device == "npu":
         hardware(args.device)
+        hardware_replay(args.device)
     print(f"PASS {args.device}", flush=True)

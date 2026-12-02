@@ -402,7 +402,7 @@ def _finish_eden(codes, scales, seed, step):
 
 
 def _rotated_eden(x, matrix, seed):
-    if ascend.graph_enabled(x):
+    if ascend.graph_enabled(x) or (x.numel() > 2**20 and ascend.replay_optimized(x)):
         size = matrix.size(0)
         rows, cols = x.shape
         width = math.ceil(cols / size) * size
@@ -415,7 +415,13 @@ def _rotated_eden(x, matrix, seed):
         for start in range(0, rows, step):
             block = slice(start, start + step)
             values = x[block] if width == cols else F.pad(x[block], (0, width-cols))
-            c, scales[block] = op(values, first, order)
+            if ascend.graph_enabled(x):
+                c, scales[block] = op(values, first, order)
+            else:
+                # Keep eager matmul and its reduction order. Only the row range changes.
+                rotated = _apply_rotation(values, matrix)
+                c, scales[block] = ascend.eden_estimate(rotated.reshape(values.size(0), -1, 16))
+                del rotated
             codes[block] = c.flatten(1)
         return _finish_eden(codes, scales, seed, step)
     if x.is_cuda:
@@ -460,6 +466,23 @@ def _te_rotation(device):
     return _signed_rotation(_te_signs(device))
 
 
+def _cached_tile_weight(weight, master, cache):
+    if (cache is None or weight.numel() < 2**22 or any(n % 16 for n in weight.shape)
+            or not ascend.replay_optimized(weight)):
+        return None
+    key = "nvfp4_16x16_scales"
+    saved = cache.get(weight, key)
+    if saved is None:
+        if not cache.fits(weight, weight.numel() // 256 + 4):
+            return None
+        peak = _absolute_max(master)
+        scale = peak / peak.new_tensor(2688.)
+        value, plan = ascend.tiled_weight(master, scale, None)
+        cache.put(weight, key, (scale, plan))
+        return value
+    return ascend.tiled_weight(master, *saved)[0]
+
+
 def te_backward(g, x, w, *, weight_t=None):
     """TE default: two-dimensional weights, rowwise SR dY, RHT16 on wgrad."""
     g = g.reshape(-1, g.shape[-1]).bfloat16()
@@ -468,7 +491,12 @@ def te_backward(g, x, w, *, weight_t=None):
     if weight_t is None:
         if ascend.accelerated(w):
             # Max and deterministic element rounding in square tiles commute with transpose.
-            weight_t = quantize(w.bfloat16(), tile=16, metadata=False).value.T
+            from .weight_cache import active_weight_cache
+            master = w.bfloat16()
+            projection = _cached_tile_weight(w, master, active_weight_cache())
+            if projection is None:
+                projection = quantize(master, tile=16, metadata=False).value
+            weight_t = projection.T
         else:
             weight_t = quantize(w.bfloat16().T, tile=16, metadata=False).value
     dx = gq @ weight_t.T
@@ -498,7 +526,7 @@ _ABLATION = {
 
 
 def _projection_weights(weight, recipe, tile, radius, use_packed, needs_master, replay_only):
-    from .weight_cache import active_weight_cache
+    from .weight_cache import active_weight_cache, defers_backward_weights
     cache = active_weight_cache()
     if cache is not None:
         cached = cache.get(weight, recipe)
@@ -506,10 +534,27 @@ def _projection_weights(weight, recipe, tile, radius, use_packed, needs_master, 
             return cached
     master = weight.bfloat16()
     shared = recipe == "shared_residual"
-    peak = _absolute_max(master) if shared else None
+    # A byte per row-16 group can cover all 7B projections within the normal step cache.
+    use_plan = (radius == 3 and tile == 1 and weight.shape[1] % 32 == 0 and cache is not None
+                and weight.numel() >= 2**22 and ascend.replay_optimized(weight))
+    plan_key = ("row16_scale", radius)
+    retained = cache.get(weight, plan_key) if use_plan else None
+    use_plan = use_plan and (retained is not None or cache.fits(weight, weight.numel() // 16 + 4))
+    peak = retained[0] if retained is not None else (_absolute_max(master) if shared or use_plan else None)
+    # Checkpoint will discard the saved value. Keep full operands only if the step cache can reuse them.
+    forward_only = (recipe in ("shared_residual", "dense_residual") and defers_backward_weights()
+                    and (use_plan or cache is None or not cache.fits(weight, weight.numel() * (7 if shared else 8))))
     tail = effective = None
-    if shared and ascend.accelerated(weight):
-        projection, effective = ascend.shared_projection(master, peak, replay_only)
+    tile_weight = _cached_tile_weight(weight, master, cache) if tile == 16 and not radius else None
+    if tile_weight is not None:
+        projection = tile_weight
+    elif use_plan:
+        projection, effective, encoded = ascend.planned_projection(
+            master, peak, None if retained is None else retained[1], shared, replay_only, forward_only)
+        if encoded is not None:
+            cache.put(weight, plan_key, (peak, encoded))
+    elif shared and ascend.accelerated(weight):
+        projection, effective = ascend.shared_projection(master, peak, replay_only, forward_only)
     else:
         quantized = quantize(master, tile=tile, radius=radius, amax=peak, metadata=shared, decode=not shared)
         projection = quantized.value
@@ -522,13 +567,16 @@ def _projection_weights(weight, recipe, tile, radius, use_packed, needs_master, 
         elif shared:
             main, short, effective = shared_weights(master, quantized, peak=peak)
             projection = torch.cat((main, short), 1)
-        elif recipe == "dense_residual":
-            if ascend.accelerated(weight):
-                tail = quantize(master - projection, metadata=False).value
-                effective = projection + tail
-            else:
-                tail = quantize((master.float() - projection.float()).bfloat16(), metadata=False).value
-                effective = (projection.float() + tail.float()).bfloat16()
+    if recipe == "dense_residual":
+        if ascend.accelerated(weight):
+            tail = quantize(master - projection, metadata=False).value
+            effective = None if forward_only else projection + tail
+        else:
+            tail = quantize((master.float() - projection.float()).bfloat16(), metadata=False).value
+            effective = (projection.float() + tail.float()).bfloat16()
+    if forward_only:
+        # Non-reentrant checkpoint records shape/dtype/device here and materializes the actual value on replay.
+        effective = master.new_empty(()).expand_as(master)
     weight_t = None
     if recipe in ("nvfp4", "sar") and cache is not None and not ascend.accelerated(weight):
         # The weights also use 16x16 scales on the transposed contraction.
@@ -537,8 +585,10 @@ def _projection_weights(weight, recipe, tile, radius, use_packed, needs_master, 
         if cache.fits(weight, weight.numel() * bytes_per_element):
             weight_t = quantize(master.T, tile=16, metadata=False).value
     result = projection, tail, effective, master if needs_master else None, weight_t
-    if cache is not None and not replay_only:
-        cache.put(weight, recipe, result)
+    if cache is not None and not replay_only and not use_plan and not forward_only:
+        # Leave space for the compact tile scales of later 7B blocks.
+        if tile_weight is None or cache.fits(weight, (2 + 2 * needs_master) * weight.numel() + 32 * 2**20):
+            cache.put(weight, recipe, result)
     return result
 
 
@@ -636,7 +686,7 @@ def linear(x, weight, bias, recipe, role):
         raise ValueError(f"Unsupported H200 projection recipe {recipe!r}")
     from .weight_cache import capture_checkpoint_output, replays_terminal_projection, take_checkpoint_output
     replayed = take_checkpoint_output(role) if role in ("fc1", "qkv") else None
-    out = _Linear.apply(x, weight, recipe, role == "fc2" and replays_terminal_projection(), replayed)
+    out = _Linear.apply(x, weight, recipe, replays_terminal_projection(role), replayed)
     if role in ("fc1", "qkv") and replayed is None:
         capture_checkpoint_output(role, out)
     return out if bias is None else out+bias.to(out.dtype)

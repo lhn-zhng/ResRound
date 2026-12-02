@@ -48,7 +48,14 @@ class Projection(nn.Module):
         else:
             self.impl = nn.Linear(inputs, outputs, bias=bias)
 
-    def forward(self, x):
+    def forward(self, x, projection_context=None):
+        if projection_context is not None:
+            context = partial(checkpoint_context, projection_context, omit_terminal_output=True,
+                              terminal_role=self.role, defer_backward_weights=ascend.replay_optimized(x))
+            return checkpoint(self._project, x, use_reentrant=False, context_fn=context)
+        return self._project(x)
+
+    def _project(self, x):
         if not self.training:
             return F.linear(x, self.impl.weight, self.impl.bias)
         if self.recipe == "bf16":
@@ -72,11 +79,11 @@ class Block(nn.Module):
         self.fc2 = Projection(cfg.ff, cfg.width, cfg.gpt2, recipe, "fc2")
         self.dropout = nn.Dropout(cfg.dropout)
 
-    def attention(self, x, rotary):
+    def attention(self, x, rotary, projection_context=None):
         b, t, w = x.shape
         d = w // self.cfg.heads
         # Megatron stores Q, K, V consecutively within each attention head.
-        qkv = self.qkv(self.input_norm(x)).reshape(b, t, self.cfg.heads, 3, d)
+        qkv = self.qkv(self.input_norm(x), projection_context).reshape(b, t, self.cfg.heads, 3, d)
         q, k, v = split_qkv(qkv, rotary)
         dropout = self.cfg.dropout if self.training else 0.
         if ascend.accelerated(q):
@@ -84,22 +91,23 @@ class Block(nn.Module):
         else:
             attn = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
                                                   dropout_p=dropout, is_causal=True).transpose(1, 2)
-        return x + self.dropout(self.proj(attn.reshape(b, t, w)))
+        return x + self.dropout(self.proj(attn.reshape(b, t, w), projection_context))
 
-    def mlp(self, x):
-        mid = self.fc1(self.post_attention_norm(x))
+    def mlp(self, x, projection_context=None):
+        mid = self.fc1(self.post_attention_norm(x), projection_context)
         if self.cfg.gpt2:
             mid = F.gelu(mid, approximate="tanh")
         else:
             mid = swiglu(mid)
-        return x + self.dropout(self.fc2(mid))
+        return x + self.dropout(self.fc2(mid, projection_context))
 
-    def forward(self, x, rotary):
-        return self.mlp(self.attention(x, rotary))
+    def forward(self, x, rotary, projection_context=None):
+        return self.mlp(self.attention(x, rotary, projection_context), projection_context)
 
 class LanguageModel(nn.Module):
     def __init__(self, cfg, recipe, recompute=True, *, recompute_layers=None,
-                 recompute_attention_layers=None, replay_output_cache_mib=0, replay_qkv_cache_mib=0):
+                 recompute_attention_layers=None, replay_output_cache_mib=0, replay_qkv_cache_mib=0,
+                 projection_checkpoint_layers=0):
         super().__init__()
         if recompute_layers is not None and (not recompute or not 0 <= recompute_layers <= cfg.layers):
             raise ValueError(f"recompute_layers must be between 0 and {cfg.layers} with recompute enabled")
@@ -109,6 +117,9 @@ class LanguageModel(nn.Module):
                                            else recompute_attention_layers)
         if not 0 <= self.recompute_attention_layers <= self.recompute_layers:
             raise ValueError("recompute_attention_layers must be between 0 and recompute_layers")
+        if not 0 <= projection_checkpoint_layers <= self.recompute_attention_layers:
+            raise ValueError("projection checkpoint layers must fit within fully checkpointed layers")
+        self.projection_checkpoint_layers = projection_checkpoint_layers
         if min(replay_output_cache_mib, replay_qkv_cache_mib) < 0:
             raise ValueError("Checkpoint output cache budgets must be nonnegative")
         self.replay_output_cache_mib = replay_output_cache_mib
@@ -151,6 +162,7 @@ class LanguageModel(nn.Module):
         # Checkpoint replay needs FC2's saved operands, but its output has no
         # consumer that saves a tensor for backward.
         replay_context = partial(checkpoint_context, recompute_context,
+                                 defer_backward_weights=ascend.replay_optimized(x),
                                  omit_terminal_output=self.cfg.dropout == 0 and (x.is_cuda or ascend.accelerated(x)))
         # The last eligible blocks replay first and release retained outputs
         # before earlier blocks run backward.
@@ -174,6 +186,9 @@ class LanguageModel(nn.Module):
                     context = partial(replay_context, output_budgets=retain)
             if not self.training or index >= self.recompute_layers:
                 x = block(x, rotary)
+            elif self.recompute_attention_layers - self.projection_checkpoint_layers <= index < self.recompute_attention_layers:
+                # Keep attention and activation autograd state. Rebuild only the four linear operands.
+                x = block(x, rotary, recompute_context)
             elif index < self.recompute_attention_layers:
                 x = checkpoint(block, x, rotary, use_reentrant=False,
                                context_fn=context)

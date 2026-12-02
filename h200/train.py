@@ -54,6 +54,8 @@ def arguments():
     p.add_argument("--eval-every", type=int, default=100)
     p.add_argument("--eval-batches", type=int, default=2, help="fixed local microbatches per rank at each evaluation")
     memory = p.add_mutually_exclusive_group()
+    p.add_argument("--projection-checkpoint-layers", type=int,
+                   help="retain attention/MLP activations and checkpoint individual linears in N blocks")
     memory.add_argument("--no-recompute", action="store_true")
     memory.add_argument("--recompute-layers", type=int,
                         help="checkpoint the first N transformer blocks (default: all)")
@@ -202,8 +204,8 @@ def run():
         if args.recipe not in npu_recipes:
             raise ValueError(f"910B recipes: {', '.join(npu_recipes)}")
         if any(os.environ.get(key, default) not in ("0", "1")
-               for key, default in (("ASCEND_ACCEL", "1"), ("ASCEND_GRAPH", "0"))):
-            raise ValueError("ASCEND_ACCEL and ASCEND_GRAPH accept 0 or 1")
+               for key, default in (("ASCEND_ACCEL", "1"), ("ASCEND_GRAPH", "0"), ("ASCEND_REPLAY_OPT", "1"))):
+            raise ValueError("ASCEND_ACCEL, ASCEND_GRAPH and ASCEND_REPLAY_OPT accept 0 or 1")
     device = torch.device(args.device, local) if args.device != "cpu" else torch.device("cpu")
     if device.type == "cuda":
         torch.cuda.set_device(device)
@@ -277,6 +279,22 @@ def run():
         raise FileNotFoundError(f"No complete checkpoint in {output}")
     if not args.resume and (committed or (output / "metrics.jsonl").exists()):
         raise FileExistsError(f"Choose a fresh output directory or --resume: {output}")
+    restored = committed[-1] if args.resume else None
+    info = json.loads((restored / "run.json").read_text()) if restored else None
+    eligible = full_replay if args.recompute_attention_layers is None else args.recompute_attention_layers
+    projection_layers = args.projection_checkpoint_layers
+    if projection_layers is None:
+        if restored:
+            projection_layers = info["signature"].get("projection_checkpoint_layers", 0)
+        else:
+            projection_layers = int(device.type == "npu" and args.model == "7b" and args.micro_batch == 1
+                                    and eligible > 0 and os.environ.get("ASCEND_ACCEL", "1") == "1"
+                                    and os.environ.get("ASCEND_REPLAY_OPT", "1") == "1"
+                                    and not (args.replay_output_cache_mib or args.replay_qkv_cache_mib))
+    if not 0 <= projection_layers <= eligible:
+        raise ValueError("--projection-checkpoint-layers exceeds the fully checkpointed layers")
+    if projection_layers:
+        signature["projection_checkpoint_layers"] = projection_layers
     torch.manual_seed(seed)
     # Build on the assigned GPU so eight workers do not materialize eight
     # full FP32 models in node RAM during initialization.
@@ -285,7 +303,8 @@ def run():
                             recompute_layers=args.recompute_layers,
                             recompute_attention_layers=args.recompute_attention_layers,
                             replay_output_cache_mib=args.replay_output_cache_mib,
-                            replay_qkv_cache_mib=args.replay_qkv_cache_mib)
+                            replay_qkv_cache_mib=args.replay_qkv_cache_mib,
+                            projection_checkpoint_layers=projection_layers)
     if args.init_hf and not args.resume:
         if args.model != "7b":
             raise ValueError("--init-hf is for the matching Llama-2 7B architecture")
@@ -301,11 +320,8 @@ def run():
                 layer._ranking_phase = 2
                 layer.phase.fill_(2)
         signature["benchmark_tetra_layout"] = "synthetic_frozen_permutation"
-    restored = None
     start = 0
-    if args.resume:
-        restored = committed[-1]
-        info = json.loads((restored / "run.json").read_text())
+    if restored:
         if info["signature"] != signature:
             raise ValueError("Checkpoint and requested recipe, data, schedule, or parallel configuration differ")
         start = info["step"]
@@ -353,7 +369,8 @@ def run():
         "fused_available" if enabled(net.embedding.weight) else "torch_reference")
     platform_info = {}
     if device.type == "npu":
-        platform_info.update(torch_npu=str(torch_npu.__version__), npu_model=torch.npu.get_device_name(local))
+        platform_info.update(torch_npu=str(torch_npu.__version__), npu_model=torch.npu.get_device_name(local),
+                             ascend_replay_opt=os.environ.get("ASCEND_REPLAY_OPT", "1"))
         kernel_mode = "npu_bf16" if args.recipe == "bf16" else "npu_software_qdq"
     record(dict(event="start", backend="bf16_matmul_qdq", quantization_kernels=kernel_mode,
                 rank_count=world, device=str(device), weight_cache_mib=args.weight_cache_mib,
@@ -365,6 +382,9 @@ def run():
         return
     warmup = max(1, int(steps * (.1 if cfg.gpt2 else .01)))
     minimum = 3e-5 if args.model in ("345m", "1p24b") else 1.5e-5
+    phase_events = []
+    if device.type == "npu" and args.benchmark_only and os.environ.get("ASCEND_PHASE_TIMING") == "1":
+        phase_events = [[torch.npu.Event(enable_timing=True) for _ in range(3)] for _ in range(accum)]
     for step in range(start + 1, end + 1):
         if device.type == "npu":
             torch.npu.synchronize(device)
@@ -387,9 +407,15 @@ def run():
                 with ctx:
                     # Each BF16 projection is used once in the forward.
                     # AMP's cast cache would retain another copy of the model.
+                    if phase_events:
+                        phase_events[micro][0].record()
                     with torch.autocast(device.type, dtype=torch.bfloat16, cache_enabled=args.recipe != "bf16"):
                         loss = token_loss(wrapped(x), y, unmasked_training=True)
+                    if phase_events:
+                        phase_events[micro][1].record()
                     (loss / accum).backward()
+                    if phase_events:
+                        phase_events[micro][2].record()
                 loss_sum += loss.detach() / accum
         if world > 1 and args.grad_sync == "inplace":
             average_gradients_inplace(net, world)
@@ -405,14 +431,19 @@ def run():
             torch.npu.synchronize(device)
         elapsed = time.monotonic() - tick
         peak = getattr(torch, device.type).max_memory_allocated(device) if device.type in ("cuda", "npu") else 0
+        phases = {}
+        if phase_events:
+            phases = {key: sum(events[i].elapsed_time(events[i+1]) for events in phase_events) / 1000
+                      for i, key in enumerate(("forward_seconds", "backward_seconds"))}
         if world > 1 and device.type == "npu":
-            maxima = torch.tensor([elapsed, peak / 2**20], dtype=torch.float32, device=device)
+            maxima = torch.tensor([elapsed, peak / 2**20, *phases.values()], dtype=torch.float32, device=device)
             dist.all_reduce(maxima, op=dist.ReduceOp.MAX)
-            elapsed, peak_mib = maxima.tolist()
+            elapsed, peak_mib, *phase_maxima = maxima.tolist()
+            phases = dict(zip(phases, phase_maxima))
             peak = round(peak_mib * 2**20)
         record(dict(event="train", step=step, tokens=step * batch * cfg.context, loss=val,
                     lr=lr, step_seconds=elapsed, tokens_per_second=batch * cfg.context / elapsed,
-                    peak_bytes=peak))
+                    peak_bytes=peak, **phases))
         if args.benchmark_only:
             continue
         if step % args.eval_every == 0 or step == end:

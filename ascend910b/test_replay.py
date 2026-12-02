@@ -11,7 +11,7 @@ from . import RECIPES
 from h200.model import CONFIGS, LanguageModel
 from h200.recipes import core, tetrajet
 from h200.recipes.core import set_rounding_counter
-from h200.recipes.weight_cache import weight_cache
+from h200.recipes.weight_cache import active_weight_cache, weight_cache
 
 
 class ReplayTests(unittest.TestCase):
@@ -28,6 +28,26 @@ class ReplayTests(unittest.TestCase):
                     w = torch.randn(128, 128, requires_grad=True)
                     core.linear(x, w, None, recipe, "fc1").sum().backward()
                     self.assertEqual(sum(c.kwargs.get("tile") == 16 for c in count.call_args_list), expected)
+
+    def test_large_weight_cache_invalidates_after_update(self):
+        torch.set_num_threads(1)
+        torch.manual_seed(12)
+        weight = torch.randn(2048, 2048)
+        for recipe in ("strong_no_residual", "nvfp4"):
+            tile, radius = (1, 3) if recipe == "strong_no_residual" else (16, 0)
+            def projection():
+                return core._projection_weights(weight, recipe, tile, radius, False, False, False)[0]
+            with self.subTest(recipe=recipe), patch.object(core.ascend, "accelerated", return_value=True), \
+                    patch("h200.recipes.weight_cache.accelerated", return_value=True), weight_cache(1):
+                cache = active_weight_cache()
+                expected = projection()
+                self.assertEqual(cache.used, 4 + weight.numel() // (16 * tile))
+                with patch.object(core.ascend, "row_search", side_effect=AssertionError("repeated search")):
+                    torch.testing.assert_close(projection(), expected, rtol=0, atol=0)
+                weight.mul_(.5)
+                torch.testing.assert_close(projection(), core.quantize(weight.bfloat16(), tile=tile, radius=radius).value,
+                                           rtol=0, atol=0)
+                self.assertEqual(cache.used, 4 + weight.numel() // (16 * tile))
 
     def test_frozen_tetra_gradients(self):
         torch.manual_seed(916)
@@ -64,16 +84,26 @@ class ReplayTests(unittest.TestCase):
                             loss = model(tokens).float().square().mean()
                         loss.backward()
                     return [p.grad for p in model.parameters()]
+                if recipe == "tetrajet_v2":
+                    for model in (base, fast):
+                        for layer in model.modules():
+                            if isinstance(layer, tetrajet.TetraLinear):
+                                layer._ranking_phase = 2
+                                layer.channel_order.copy_(layer.channel_order.flip(0))
                 expected = grads(base)
+                # Exercise both whole blocks and mixed block/projection boundaries.
+                fast.projection_checkpoint_layers = 1
                 with ExitStack() as ctx:
                     for symbol in ("h200.model.ascend.accelerated", "h200.recipes.weight_cache.accelerated",
                                    "h200.recipes.replay_linear.accelerated"):
                         ctx.enter_context(patch(symbol, return_value=True))
                     ctx.enter_context(patch("h200.model.ascend.attention", cpu_attention))
-                    ctx.enter_context(weight_cache(8))
-                    actual = grads(fast)
-                for a, b in zip(actual, expected):
-                    torch.testing.assert_close(a, b, atol=0, rtol=0)
+                    for mib in (8, 0):
+                        fast.zero_grad(set_to_none=True)
+                        with weight_cache(mib):
+                            actual = grads(fast)
+                        for a, b in zip(actual, expected):
+                            torch.testing.assert_close(a, b, atol=0, rtol=0)
 
 
 if __name__ == "__main__":
