@@ -2,6 +2,37 @@
 
 本分支以可运行的 H200 交付提交 `74518a4` 为起点。训练入口共用模型、数据窗口、学习率日程和八种方法的前反向定义。在 910B 上，权重、激活和梯度按各自配方量化，再解码为 BF16 做矩阵乘。基础 NVFP4、SAR、Quartet-II、TetraJet-v2、强无残差、全宽残差、两权重共享残差和 BF16 均有入口。报告 910B 的结果时请注明 BF16 GEMM 数值模拟。
 
+## 针对现场 203.5 秒一步的排查和更新
+
+现场记录中，7B 基础 NVFP4 为 227.9 秒/步，开启 512 MiB 权重缓存后为 203.5 秒/步，BF16 为 7.95 秒/步。若三组的 token 数和计时口径一致，开缓存减少 24.4 秒，即步时下降 10.7%，仍是 BF16 的 25.6 倍。截图没有给出软件提交号、卡数、累积次数或预热方法。下面的 50cdb3c 对照用来在同一台机器上重新建立基准。
+
+**第一步只用一张卡。** 在训练使用的同一 Python 环境和代码根目录运行。默认的 direct 实现只依赖现有的 torch 和 torch_npu。byte 尺度解码改用 256 项查表；常见的 E4M3 编码后立即解码直接舍入到最终值。基础 NVFP4 和 SAR 的 16×16 权重按每个方块计算一次尺度，行量化直接生成 BF16 操作数。共享残差系列的尺度搜索先比较解码值，再编码胜者，紧凑 EDEN 直接生成解码值。
+
+```bash
+python3 -m ascend910b.bench_qdq --backend direct
+```
+
+命令先对照边界、尺度、量化结果及随机数状态，再做设备同步计时，输出 reference 和 direct 的中位毫秒数。报告分别列出 22016×4096 个元素的 uint8/int32 解码、真实权重的 352256 个 uint8 尺度解码、无缓存量化、首次建缓存、缓存命中，以及 2048×22016 梯度的随机行量化。整张权重的单算子耗时不能直接当作一步内尺度解码的耗时。
+
+**有 Triton-Ascend 时同时测融合内核。** 已交付的两种架构镜像均核到 Triton-Ascend 包。公司自建环境可以先运行下列导入检查。两种实现均不需要 TorchAir，无需访问内部 pip 源。triton 模式对连续的 16×16 权重将尺度、E2M1 舍入和 BF16 写回融合为一次内核启动；命中缓存时直接读取尺度。对行量化，随机数仍按原分块由 PyTorch 生成，交给内核作舍入。其余路径沿用 direct 或已有实现。
+
+```bash
+python3 -c 'import torch_npu, triton, triton.backends.ascend; print(triton.__version__)'
+python3 -m ascend910b.bench_qdq --backend triton
+```
+
+**只让通过验收的版本进入整步对照。** 以下示例假定单节点 8 卡、全局批 32、每卡微批 1。复测截图时要换成现场原有的卡数、全局批、序列长度、同步方式、初始化与数据。bench 默认使用合成 token；要测现场训练数据，追加 `--data /work/data`。有 Triton 时将命令里的 `fast` 换为 `triton` 即可和同一基线比较。先只跑 NVFP4，在实际整步有收益后用新目录换成 `--recipes shared_residual`。两种方法的热点可以不同。新作业可用 `ASCEND_QDQ=reference` 复用上版量化路径。
+
+```bash
+NPUS_PER_NODE=8 python3 -m ascend910b.bench --model 7b --recipes nvfp4 \
+  --modes 50cdb3c fast --global-batch 32 --micro-batch 1 --weight-cache-mib 512 \
+  --warmup 1 --measure 2 --phase-timing --profile-qdq --out /work/runs/7b-nvfp4-qdq
+```
+
+`summary.json` 中的 `seconds` 和 `speedup_vs_50cdb3c` 对比稳定整步。`--profile-qdq` 会在每组末尾额外执行一步，写入 `nvfp4/<模式>/qdq_profile.json`，该步从基准中排除。文件按 rank 0 计算流上的耗时排序，给出前向和反向（含重计算）各类量化的调用次数、累计秒数，并区分权重尺度缓存命中与未命中。外层已计时的操作会包含其子操作。矩阵乘、多卡通信、优化器等仍计入整步，两份文件可用来判断下一轮应优化的部分。
+
+本机 PyTorch 跑通了八种方法的小模型更新对照。融合内核在 NVIDIA 源机做了数值交叉验证，含完整 7B FC1 尺寸；910B 上的编译、数值一致性和吞吐以以上现场验收为准。精确除法使用 Triton 的 div_rn。[Triton-Ascend 数学算子文档](https://triton-ascend.readthedocs.io/en/latest/python-api/triton.language/math_ops.html)
+
 ## 带进内网的文件
 
 直接传输成品时，按宿主机 `uname -m` 从交付目录选 arm64 或 amd64 子目录，整目录上传并进入该目录执行命令。aarch64 带 `910b-arm64.oci.tar`，x86_64 带 `910b-amd64.oci.tar`。另带 `resround-910b-code.tar.gz`、`resround-smoke-data.tar.gz`、所选架构的 `SHA256SUMS-ARCH` 及 `wheels/` 下对应架构的 safetensors wheel。正式数据使用交接好的小端 uint32 的 train.bin 和 val.bin；完整语料、授权模型权重需另行上传。正式训练支持从零初始化，或为 7B 指定匹配的 Llama-2 本地权重目录。[数据来源与转换](../h200/DATA.zh-CN.md)

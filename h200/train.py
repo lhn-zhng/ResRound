@@ -262,6 +262,8 @@ def run():
         from ascend910b import RECIPES as npu_recipes
         if args.recipe not in npu_recipes:
             raise ValueError(f"910B recipes: {', '.join(npu_recipes)}")
+        if os.environ.get("ASCEND_QDQ", "direct") not in ("reference", "direct", "triton"):
+            raise ValueError("ASCEND_QDQ must be reference, direct, or triton")
         for key in ("ASCEND_ACCEL", "ASCEND_GRAPH", "ASCEND_REPLAY_OPT", "ASCEND_STEP_OPT", "ASCEND_BACKWARD_OPT"):
             if key in os.environ and os.environ[key] not in ("0", "1"):
                 raise ValueError(f"{key} accepts 0 or 1")
@@ -444,7 +446,8 @@ def run():
         "fused_available" if enabled(net.embedding.weight) else "torch_reference")
     platform_info = {}
     if device.type == "npu":
-        platform_info.update(torch_npu=str(torch_npu.__version__), npu_model=torch.npu.get_device_name(local),
+        from ascend910b.ops import qdq_mode
+        platform_info.update(ascend_qdq=qdq_mode(net.embedding.weight), torch_npu=str(torch_npu.__version__), npu_model=torch.npu.get_device_name(local),
                              ascend_replay_opt=os.environ.get("ASCEND_REPLAY_OPT", "1"),
                              ascend_step_opt=os.environ.get("ASCEND_STEP_OPT", "1"),
                              ascend_backward_opt=os.environ.get("ASCEND_BACKWARD_OPT", "1"))
@@ -470,6 +473,7 @@ def run():
     phase_events = []
     if device.type == "npu" and args.benchmark_only and os.environ.get("ASCEND_PHASE_TIMING") == "1":
         phase_events = [[torch.npu.Event(enable_timing=True) for _ in range(3)] for _ in range(accum)]
+    profile_step = int(os.environ.get("ASCEND_QDQ_PROFILE_STEP", 0)) if device.type == "npu" and args.benchmark_only else 0
     for step in range(start + 1, end + 1):
         if device.type == "npu":
             torch.npu.synchronize(device)
@@ -480,7 +484,11 @@ def run():
             group["lr"] = lr
         optimizer.zero_grad(set_to_none=True)
         loss_sum = torch.zeros((), device=device)
-        with weight_cache(args.weight_cache_mib, pair_bytes=pair_bytes, host_pair_mib=args.host_pair_cache_mib):
+        timing = contextlib.nullcontext()
+        if rank == 0 and step == profile_step:
+            from ascend910b.profile_qdq import profile
+            timing = profile(output / "qdq_profile.json", step)
+        with timing as phase, weight_cache(args.weight_cache_mib, pair_bytes=pair_bytes, host_pair_mib=args.host_pair_cache_mib):
             for micro in range(accum):
                 offset = (step - 1) * batch + (micro * world + rank) * args.micro_batch
                 x, y = train.batch(offset, args.micro_batch, device)
@@ -492,12 +500,16 @@ def run():
                 with ctx:
                     # Each BF16 projection is used once in the forward.
                     # AMP's cast cache would retain another copy of the model.
+                    if phase is not None:
+                        phase["name"] = "forward"
                     if phase_events:
                         phase_events[micro][0].record()
                     with torch.autocast(device.type, dtype=torch.bfloat16, cache_enabled=args.recipe != "bf16"):
                         loss = token_loss(wrapped(x), y, unmasked_training=True)
                     if phase_events:
                         phase_events[micro][1].record()
+                    if phase is not None:
+                        phase["name"] = "backward"
                     (loss / accum).backward()
                     if phase_events:
                         phase_events[micro][2].record()

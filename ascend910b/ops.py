@@ -21,6 +21,18 @@ def backward_optimized(x):
     return step_optimized(x) and os.environ.get("ASCEND_BACKWARD_OPT", "1") == "1"
 
 
+def qdq_mode(x):
+    if not accelerated(x) or graph_enabled(x):
+        return "reference"
+    return os.environ.get("ASCEND_QDQ", "direct")
+
+
+@lru_cache(maxsize=16)
+def _byte_values(device):
+    # Built once on CPU. All 256 byte patterns follow the original decoder.
+    return _decode_bits(torch.arange(256, dtype=torch.int32)).to(device)
+
+
 def e4m3_code(magnitude):
     # Round FP32 to nearest-even, saturating at E4M3FN's last finite code.
     x = magnitude.float().clamp(0, 448).contiguous()
@@ -29,14 +41,47 @@ def e4m3_code(magnitude):
     return torch.where(x < 2.0**-6, (x * 512).round().int(), normal)
 
 
-def e4m3_value(code):
+def _decode_bits(code):
     code = code.int()
     normal = ((code + 960) << 20).contiguous().view(torch.float32)
     return torch.where(code < 8, code.float() * (1. / 512.), normal)
 
 
+def e4m3_value(code):
+    mode = qdq_mode(code)
+    if mode == "triton" and code.numel() and code.is_contiguous():
+        from .fused_qdq import decode
+        return decode(code)
+    if mode != "reference" and code.dtype == torch.uint8:
+        return torch.index_select(_byte_values(code.device), 0, code.reshape(-1).int()).reshape(code.shape)
+    return _decode_bits(code)
+
+
+def round_micro(x):
+    if qdq_mode(x) == "reference":
+        return e4m3_value(e4m3_code(x))
+    x = x.float().clamp(0, 448).contiguous()
+    bits = x.view(torch.int32)
+    normal = ((bits + 0x7ffff + ((bits >> 20) & 1)) & ~0xfffff).view(torch.float32)
+    return torch.where(x < .015625, (x * 512).round() * (1. / 512.), normal)
+
+
 def e4m3(x):
-    return e4m3_value(e4m3_code(x.abs())).copysign(x)
+    return round_micro(x.abs()).copysign(x)
+
+
+def round_e2(x, noise=None):
+    # Neighbor spacings for E2M1 are 1/2, 1 and 2. Powers of two are exact.
+    a = x.abs()
+    spacing = torch.where(a < 2., .5, torch.where(a < 4., 1., 2.))
+    units = a.clamp(max=6.) / spacing
+    if noise is None:
+        value = units.round() * spacing
+    else:
+        lo = units.floor()
+        value = (lo + (noise < units - lo)) * spacing
+    return torch.where(a > 0., value.copysign(x), 0.) + 0.
+
 
 
 @lru_cache(maxsize=8)
@@ -86,22 +131,32 @@ def row_search(group, scale_global, refit_global, radius, protect_zero, *, recor
     if record:
         winner = base + 128  # The initial code uses a different FP32 global factor.
     scale = e4m3_value(base) * scale_global
-    code = codes(group * scale.clamp_min(1e-35).reciprocal())
+    direct = qdq_mode(group) != "reference"
+    normalized = group * scale.clamp_min(1e-35).reciprocal()
+    code = round_e2(normalized) if direct else codes(normalized)
     target = torch.where(code != 0, group, 0.) if protect_zero else group
-    best = (levels(code) * scale - target).square().sum(-1, keepdim=True)
+    value = code if direct else levels(code)
+    best = (value * scale - target).square().sum(-1, keepdim=True)
     for offset in range(-radius, radius + 1):
         if offset:
             candidate_micro = (base + offset).clamp(1, 126)
             micro = e4m3_value(candidate_micro)
-            candidate = codes(target * (micro * refit_global).clamp_min(1e-35).reciprocal())
+            normalized = target * (micro * refit_global).clamp_min(1e-35).reciprocal()
+            candidate = round_e2(normalized) if direct else codes(normalized)
             candidate_scale = micro * scale_global
-            cost = (levels(candidate) * candidate_scale - target).square().sum(-1, keepdim=True)
+            value = candidate if direct else levels(candidate)
+            cost = (value * candidate_scale - target).square().sum(-1, keepdim=True)
             take = cost < best
             code = torch.where(take, candidate, code)
             scale = torch.where(take, candidate_scale, scale)
             best = torch.minimum(best, cost)
             if record:
                 winner = torch.where(take, candidate_micro, winner)
+    if direct:
+        # Encode only the winning level for each element.
+        mag = code.abs()
+        index = torch.where(mag <= 2., 2. * mag, torch.where(mag == 6., 7., mag + 2.))
+        code = index.copysign(code)
     if record:
         return code.to(torch.int8), scale, winner.to(torch.uint8)
     return code.to(torch.int8), scale
@@ -180,8 +235,11 @@ def eden_estimate(group, compact=False):
     initial = group.abs().amax(-1, keepdim=True) * (((17. / 16) * .93) / 6.)
     base = (initial.contiguous().view(torch.int32) & ~((1 << 19) - 1)).view(torch.float32)
     norm = group / base.clamp_min(1e-35)
-    c = codes(norm)
-    decoded = levels(c)
+    if compact and qdq_mode(group) != "reference":
+        decoded = round_e2(norm)
+    else:
+        c = codes(norm)
+        decoded = levels(c)
     dot = (norm * decoded).sum(-1, keepdim=True)
     corr = torch.where(dot == 0, 1., norm.square().sum(-1, keepdim=True) / dot.clamp_min(1e-35))
     scale = (base * corr).bfloat16()
@@ -202,7 +260,7 @@ def eden_decode(code, scales, tensor_scale, noise, compact=False, direct_scale=F
         micro = torch.where(target < .015625, (target * 512).round() * (1. / 512.), normal)
     else:
         rounded = torch.where(upper, bits | mask, bits & ~mask).view(torch.float32)
-        micro = e4m3_value(e4m3_code(torch.where((target >= .015625) & (target <= 448), rounded, target)))
+        micro = round_micro(torch.where((target >= .015625) & (target <= 448), rounded, target))
     decoded = code.float() * .5 if compact else levels(code)
     return (decoded * (micro * tensor_scale)).bfloat16()
 
@@ -212,7 +270,7 @@ def tetra_chunk(groups, noise):
     outer = peak.amax(-2, keepdim=True) / 2688
     outer = torch.where(outer == 0, 1., outer)
     ratio = peak / outer / 6
-    micro = e4m3_value(e4m3_code(torch.where(ratio == 0, 2.**-9, ratio)))
+    micro = round_micro(torch.where(ratio == 0, 2.**-9, ratio))
     scale = outer * micro
     z = groups / torch.where(scale != 0, scale, 1.)
     if noise is not None:
@@ -258,12 +316,20 @@ def graph_enabled(x):
     return accelerated(x) and os.environ.get("ASCEND_GRAPH", "0") == "1"
 
 
+def row_values(group, global_scale, inherited, noise):
+    peak = group.abs().amax(-1, keepdim=True)
+    scale = round_micro(peak / (6 * global_scale.clamp_min(1e-35))) * global_scale
+    divisor = scale.clamp_min(1e-35)
+    x = group / divisor if inherited else group * divisor.reciprocal()
+    return (round_e2(x, noise) * scale).bfloat16()
+
+
 def block_quantize(group, global_scale, tile, inherited, noise):
     peak = group.abs().amax(-1, keepdim=True)
     if tile == 16:
         chunks = peak.reshape(-1, 16, peak.size(1), 1)
         peak = chunks.amax(1, keepdim=True).expand_as(chunks).reshape_as(peak)
-    scale = e4m3_value(e4m3_code(peak / (6 * global_scale.clamp_min(1e-35)))) * global_scale
+    scale = round_micro(peak / (6 * global_scale.clamp_min(1e-35))) * global_scale
     divisor = scale.clamp_min(1e-35)
     x = group / divisor if inherited else group * divisor.reciprocal()
     if noise is None:
@@ -329,7 +395,7 @@ def tetra_rotated_bf16(matrix, seed):
 
 
 def _shared_from_primary(weight, code, scale, global_scale, wide_global, effective_only, forward_only=False):
-    micro = e4m3_value(e4m3_code(scale / global_scale.clamp_min(1e-35)))
+    micro = round_micro(scale / global_scale.clamp_min(1e-35))
     main, offset = fit_chunk(weight, code, micro * wide_global)
     return _shared_outputs(main, offset, wide_global, effective_only, forward_only)
 
@@ -362,11 +428,14 @@ def _planned_chunk(weight, plan, global_scale, refit_global, shared, effective_o
         micro = e4m3_value(encoded & 127)
         scale = micro * global_scale
         divisor = torch.where(encoded >= 128, scale, micro * refit_global)
-        code = codes(groups * divisor.clamp_min(1e-35).reciprocal()).to(torch.int8)
+        normalized = groups * divisor.clamp_min(1e-35).reciprocal()
+        if not shared and qdq_mode(weight) != "reference":
+            return (round_e2(normalized) * scale).reshape_as(weight).bfloat16(), None, None, None
+        code = codes(normalized).to(torch.int8)
         recorded = None
     choices = None
     if shared and (record_pairs or pairs is not None):
-        micro = e4m3_value(e4m3_code(scale / global_scale.clamp_min(1e-35)))
+        micro = round_micro(scale / global_scale.clamp_min(1e-35))
         if record_pairs:
             main, offset, choices = _fit_pairs(weight, code, micro * refit_global, True)
         else:
@@ -430,26 +499,32 @@ def shared_projection(weight, peak, effective_only, forward_only=False):
     return packed, effective
 
 
-def _tile_weight_chunk(weight, global_scale, stored):
-    blocks = weight.bfloat16().float().reshape(weight.size(0) // 16, 16, weight.size(1) // 16, 16)
+def _tile_weight_chunk(weight, global_scale, stored, cast_master=True):
+    source = weight.bfloat16() if cast_master else weight
+    blocks = source.float().reshape(weight.size(0) // 16, 16, weight.size(1) // 16, 16)
     if stored is None:
         peak = blocks.abs().amax(-1).amax(1)
         stored = e4m3_code(peak / (6 * global_scale.clamp_min(1e-35))).to(torch.uint8)
     scale = e4m3_value(stored)[:, None, :, None] * global_scale
-    rounded = levels(codes(blocks * scale.clamp_min(1e-35).reciprocal())) * scale
+    normalized = blocks * scale.clamp_min(1e-35).reciprocal()
+    level = round_e2(normalized) if qdq_mode(weight) != "reference" else levels(codes(normalized))
+    rounded = level * scale
     return rounded.reshape_as(weight).bfloat16(), stored
 
 
-def tiled_weight(weight, global_scale, plan):
+def tiled_weight(weight, global_scale, plan, *, record=True, cast_master=True):
+    if qdq_mode(weight) == "triton" and weight.is_contiguous():
+        from .fused_qdq import tiled_weight as fused
+        return fused(weight, global_scale, plan, record, cast_master)
     rows, cols = weight.shape
     step = max(16, (2**20 // cols // 16) * 16)
     result = torch.empty_like(weight, dtype=torch.bfloat16)
-    recorded = weight.new_empty((rows // 16, cols // 16), dtype=torch.uint8) if plan is None else None
+    recorded = weight.new_empty((rows // 16, cols // 16), dtype=torch.uint8) if plan is None and record else None
     op = chunk_operator(_tile_weight_chunk, weight)
     for start in range(0, rows, step):
         block = slice(start, start + step)
         tiles = slice(start // 16, (start + step) // 16)
-        value, micro = op(weight[block], global_scale, None if plan is None else plan[tiles])
+        value, micro = op(weight[block], global_scale, None if plan is None else plan[tiles], cast_master)
         result[block] = value
         if recorded is not None:
             recorded[tiles] = micro

@@ -61,7 +61,7 @@ def _codes(v, stochastic=False):
 
 def _fp8(v):
     if v.device.type == "npu":
-        return ascend.e4m3_value(ascend.e4m3_code(v))
+        return ascend.round_micro(v)
     return v.clamp(0, 448).to(torch.float8_e4m3fn)
 
 
@@ -120,6 +120,12 @@ def quantize(x, *, tile=1, radius=0, protect_zero=False, global_scale=None,
         value, codes, scales = quantize_blocks(
             x, global_scale, refit_global, tile, radius, protect_zero, inherited, four_six, stochastic, metadata, decode)
         return Quantized(value, codes, scales, global_scale)
+    qdq = ascend.qdq_mode(x)
+    direct = (qdq != "reference" and not radius and not four_six and not metadata and decode
+              and not (torch.is_grad_enabled() and (x.requires_grad or global_scale.requires_grad)))
+    if (direct and tile == 16 and not stochastic and not inherited and not reuse_bf16
+            and rows and cols and not (rows % 16 or cols % 16)):
+        return Quantized(ascend.tiled_weight(x, global_scale, None, record=False, cast_master=False)[0], None, None, global_scale)
     safe_global = global_scale.clamp_min(1e-35)
     width = math.ceil(cols / 16) * 16
     if reuse_bf16:
@@ -128,6 +134,10 @@ def quantize(x, *, tile=1, radius=0, protect_zero=False, global_scale=None,
         data = x
     else:
         data = torch.empty_like(x, dtype=torch.bfloat16) if decode else None
+    if direct and qdq == "triton" and tile == 1 and not stochastic and rows and cols == width and x.is_contiguous():
+        from ascend910b.fused_qdq import row_values
+        row_values(x, global_scale, inherited, None, out=data)
+        return Quantized(data, None, None, global_scale)
     code_store = torch.empty_like(x, dtype=torch.int8) if metadata else None
     scale_store = x.new_empty((rows, width // 16, 1), dtype=torch.float32) if metadata else None
     # Bound FP32 search temporaries for 7B projections. Keep one candidate live.
@@ -136,6 +146,19 @@ def quantize(x, *, tile=1, radius=0, protect_zero=False, global_scale=None,
         block = x[start:start + step]
         n = block.shape[0]
         raw = block if width == cols and n % tile == 0 else F.pad(block, (0, width-cols, 0, (-n) % tile))
+        if direct and tile == 1 and (not stochastic or raw.is_contiguous()):
+            group = raw.reshape(n, width // 16, 16)
+            noise = torch.rand_like(group, dtype=torch.float32, memory_format=torch.contiguous_format) if stochastic else None
+            if qdq == "triton" and raw.is_contiguous():
+                from ascend910b.fused_qdq import row_values
+                if cols == width and data.is_contiguous():
+                    row_values(raw, global_scale, inherited, noise, out=data[start:start + n])
+                    continue
+                out = row_values(raw, global_scale, inherited, noise)
+            else:
+                out = ascend.row_values(group.float(), global_scale, inherited, noise)
+            data[start:start + n] = out.reshape(n, width)[:, :cols]
+            continue
         raw = raw.float()
         group = raw.reshape(-1, width // 16, 16)
         if x.device.type == "npu" and not four_six:
