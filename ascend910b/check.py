@@ -106,6 +106,14 @@ def check_projection_paths(device):
         packed, effective = ops.shared_projection(w, peak, True)
         assert packed is None
         torch.testing.assert_close(effective, ref, rtol=0, atol=0)
+        pairs = w.new_empty((w.size(0), w.size(1)//4), dtype=torch.uint8)
+        output, _, saved = ops.planned_projection(w, peak, None, True, False, True, pairs=pairs, record_pairs=True)
+        torch.testing.assert_close(output, torch.cat((main, tail), 1), rtol=0, atol=0)
+        for effective_only in (False, True):
+            output, eff, _ = ops.planned_projection(w.float(), peak, saved, True, effective_only, pairs=pairs)
+            torch.testing.assert_close(eff, ref, rtol=0, atol=0)
+            if not effective_only:
+                torch.testing.assert_close(output, torch.cat((main, tail), 1), rtol=0, atol=0)
         for shared in (False, True):
             projection, effective, plan = ops.planned_projection(w, peak, None, shared, False)
             want = torch.cat((main, tail), 1) if shared else primary.value
@@ -123,6 +131,15 @@ def check_projection_paths(device):
                     assert projection is None
                 else:
                     torch.testing.assert_close(projection, want, rtol=0, atol=0)
+    if device == "npu":
+        from h200.recipes.weight_cache import _HostTensor
+        # Drop the source before H2D. Verify immediate and prefetched reads of the same host record.
+        source = torch.randint(0, 256, (1024, 1024), dtype=torch.uint8, generator=rng)
+        saved = _HostTensor(source.to(device))
+        assert saved.value.is_pinned()
+        torch.testing.assert_close(saved.load().cpu(), source, atol=0, rtol=0)
+        saved.prefetch()
+        torch.testing.assert_close(saved.load().cpu(), source, atol=0, rtol=0)
     for nr, nc in ((17, 55), (1025, 1027)):
         w = torch.randn(nc, nr, generator=rng).T
         w[:2].zero_()
@@ -144,6 +161,19 @@ def check_projection_paths(device):
                                        core._scale_thresholds(seed, groups, device), rtol=0, atol=0)
 
 
+def check_frozen_weights(device):
+    rng = torch.Generator().manual_seed(77)
+    w = torch.randn(1104, 1024, generator=rng).to(device)
+    perm = torch.randperm(1024, generator=rng).to(device)
+    args = (w, torch.bfloat16, perm[128:], perm[:128], "frozen")
+    with patch.object(ops, "step_optimized", return_value=False):
+        ref = tetrajet._tetra_weights(*args, backward_only=True)[2]
+    with patch.object(ops, "step_optimized", return_value=True):
+        first, high, result = tetrajet._tetra_weights(*args, backward_only=True)
+    assert first is None and high is None
+    torch.testing.assert_close(result, ref, atol=0, rtol=0)
+
+
 def hardware_replay(device):
     from h200.model import CONFIGS, LanguageModel
     from h200.recipes.weight_cache import weight_cache
@@ -154,7 +184,8 @@ def hardware_replay(device):
         torch.manual_seed(17)
         previous = LanguageModel(CONFIGS["smoke"], recipe).to(device)
         candidate = copy.deepcopy(previous)
-        candidate.projection_checkpoint_layers = 2
+        candidate.projection_checkpoint_layers = 1
+        candidate.host_fc1_cache_mib = 1
         if recipe == "tetrajet_v2":
             for net in (previous, candidate):
                 for module in net.modules():
@@ -165,7 +196,7 @@ def hardware_replay(device):
             torch.manual_seed(83)
             torch.npu.manual_seed(83)
             core.set_rounding_counter(0)
-            with patch.dict(os.environ, ASCEND_REPLAY_OPT=version), weight_cache(8):
+            with patch.dict(os.environ, ASCEND_REPLAY_OPT="1", ASCEND_STEP_OPT=version), weight_cache(8):
                 for _ in range(2):
                     with torch.autocast("npu", dtype=torch.bfloat16):
                         loss = net(tokens).float().square().mean()
@@ -226,6 +257,7 @@ if __name__ == "__main__":
         torch.npu.matmul.allow_hf32 = False
     portable(args.device)
     check_projection_paths(args.device)
+    check_frozen_weights(args.device)
     if args.device == "npu":
         hardware(args.device)
         hardware_replay(args.device)

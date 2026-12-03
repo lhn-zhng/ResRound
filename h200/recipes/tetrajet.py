@@ -156,6 +156,17 @@ def _tetra_weights(weight, dtype, low, high, layout, *, backward_only=False):
     mixed = high.numel() != 0
     w8 = None
     fused = weight.dtype in (torch.bfloat16, torch.float32) and dtype == torch.bfloat16 and enabled(weight)
+    if (mixed and backward_only and weight.numel() > 2**20 and ascend.step_optimized(weight)):
+        # Build only the layout consumed by dX, without gathering both full channel matrices.
+        rows, cols = weight.shape
+        transposed = weight.new_empty((cols, rows), dtype=torch.float32)
+        step = max(1, 2**20 // cols)
+        for start in range(0, rows, step):
+            block = slice(start, start + step)
+            source = weight[block].to(dtype)
+            transposed[low, block] = _qdq(source.index_select(1, low)).T
+            transposed[high, block] = _mxfp8(source.index_select(1, high)).T
+        return None, None, transposed.T
     if fused:
         from .tetra_cuda import quantize
         w4 = quantize(weight, order=low if mixed else None, weight=True)

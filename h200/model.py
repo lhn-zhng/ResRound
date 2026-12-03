@@ -107,7 +107,7 @@ class Block(nn.Module):
 class LanguageModel(nn.Module):
     def __init__(self, cfg, recipe, recompute=True, *, recompute_layers=None,
                  recompute_attention_layers=None, replay_output_cache_mib=0, replay_qkv_cache_mib=0,
-                 projection_checkpoint_layers=0):
+                 projection_checkpoint_layers=0, host_fc1_cache_mib=0):
         super().__init__()
         if recompute_layers is not None and (not recompute or not 0 <= recompute_layers <= cfg.layers):
             raise ValueError(f"recompute_layers must be between 0 and {cfg.layers} with recompute enabled")
@@ -120,8 +120,9 @@ class LanguageModel(nn.Module):
         if not 0 <= projection_checkpoint_layers <= self.recompute_attention_layers:
             raise ValueError("projection checkpoint layers must fit within fully checkpointed layers")
         self.projection_checkpoint_layers = projection_checkpoint_layers
-        if min(replay_output_cache_mib, replay_qkv_cache_mib) < 0:
+        if min(replay_output_cache_mib, replay_qkv_cache_mib, host_fc1_cache_mib) < 0:
             raise ValueError("Checkpoint output cache budgets must be nonnegative")
+        self.host_fc1_cache_mib = host_fc1_cache_mib
         self.replay_output_cache_mib = replay_output_cache_mib
         self.replay_qkv_cache_mib = replay_qkv_cache_mib
         self.embedding = nn.Embedding(cfg.vocab, cfg.width)
@@ -166,24 +167,31 @@ class LanguageModel(nn.Module):
                                  omit_terminal_output=self.cfg.dropout == 0 and (x.is_cuda or ascend.accelerated(x)))
         # The last eligible blocks replay first and release retained outputs
         # before earlier blocks run backward.
-        budgets = []
+        retained_outputs = {}
         if self.training and (x.is_cuda or ascend.accelerated(x)):
             fc1_width = self.cfg.ff if self.cfg.gpt2 else 2 * self.cfg.ff
             tokens = x.shape[0] * x.shape[1]
-            for role, mib, width, limit in (
-                ("fc1", self.replay_output_cache_mib, fc1_width, self.recompute_layers),
-                ("qkv", self.replay_qkv_cache_mib, 3 * self.cfg.width, self.recompute_attention_layers),
+            projection_start = self.recompute_attention_layers - self.projection_checkpoint_layers
+            for role, mib, width, limit, host in (
+                ("fc1", self.replay_output_cache_mib, fc1_width, self.recompute_layers, False),
+                ("qkv", self.replay_qkv_cache_mib, 3 * self.cfg.width, self.recompute_attention_layers, False),
+                ("fc1", self.host_fc1_cache_mib, fc1_width, self.recompute_layers, True),
             ):
-                if mib and limit:
-                    budget = ProjectionReplayBudget(mib)
-                    start = max(0, limit - budget.remaining // max(1, 2 * tokens * width))
-                    budgets.append((role, start, limit, budget))
+                if not mib or not limit:
+                    continue
+                budget = ProjectionReplayBudget(mib, host=host)
+                count = budget.remaining // max(1, 2 * tokens * width)
+                for i in reversed(range(limit)):
+                    if not count:
+                        break
+                    if projection_start <= i < self.recompute_attention_layers or role in retained_outputs.get(i, {}):
+                        continue
+                    retained_outputs.setdefault(i, {})[role] = budget
+                    count -= 1
         for index, block in enumerate(self.blocks):
             context = replay_context
-            if budgets:
-                retain = {role: budget for role, start, end, budget in budgets if start <= index < end}
-                if retain:
-                    context = partial(replay_context, output_budgets=retain)
+            if index in retained_outputs:
+                context = partial(replay_context, output_budgets=retained_outputs[index])
             if not self.training or index >= self.recompute_layers:
                 x = block(x, rotary)
             elif self.recompute_attention_layers - self.projection_checkpoint_layers <= index < self.recompute_attention_layers:

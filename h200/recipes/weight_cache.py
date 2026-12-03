@@ -1,6 +1,9 @@
 """Checkpoint replay and bounded retention of projection tensors."""
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+from functools import lru_cache
+
+import torch
 
 from ascend910b.ops import accelerated
 
@@ -12,10 +15,13 @@ _replay_output = ContextVar("replay_projection_output", default=None)
 
 
 class WeightCache:
-    def __init__(self, max_mib):
+    def __init__(self, max_mib, *, host=False):
+        self.host = host
         self.budget = max_mib * 2**20
         self.used = 0
         self.entries = {}
+        self.pairs = None
+        self.host_pairs = None
 
     def get(self, weight, recipe):
         if not (weight.is_cuda or accelerated(weight)):
@@ -25,7 +31,7 @@ class WeightCache:
         if entry is not None:
             version, size, operands = entry
             if version == weight._version:
-                return operands
+                return tuple(x.load() for x in operands) if self.host else operands
             self.used -= size
             del self.entries[key]
         return None
@@ -39,7 +45,8 @@ class WeightCache:
         # Callers deduplicate fields that refer to the same tensor.
         size = sum(tensor.numel() * tensor.element_size() for tensor in operands if tensor is not None)
         if self.fits(weight, size):
-            self.entries[weight, recipe] = weight._version, size, operands
+            saved = tuple(_HostTensor(x) for x in operands) if self.host else operands
+            self.entries[weight, recipe] = weight._version, size, saved
             self.used += size
 
 
@@ -57,8 +64,16 @@ def _activate(cache):
 
 
 @contextmanager
-def _weight_cache(max_mib):
+def _weight_cache(max_mib, pair_bytes, host_pair_mib):
     cache = WeightCache(max_mib)
+    if pair_bytes:
+        if not 0 <= pair_bytes <= cache.budget:
+            raise ValueError("pair cache exceeds the step budget")
+        cache.budget -= pair_bytes
+        cache.pairs = WeightCache(0)
+        cache.pairs.budget = pair_bytes
+    if host_pair_mib:
+        cache.host_pairs = WeightCache(host_pair_mib, host=True)
     with _activate(cache):
         try:
             yield
@@ -66,10 +81,11 @@ def _weight_cache(max_mib):
             # Checkpoint replay closures can keep the cache object alive.
             cache.entries.clear()
             cache.used = 0
+            cache.pairs = cache.host_pairs = None
 
 
-def weight_cache(max_mib):
-    return _weight_cache(max_mib) if max_mib else nullcontext()
+def weight_cache(max_mib, *, pair_bytes=0, host_pair_mib=0):
+    return _weight_cache(max_mib, pair_bytes, host_pair_mib) if max_mib else nullcontext()
 
 
 def defers_backward_weights():
@@ -81,8 +97,51 @@ def replays_terminal_projection(role="fc2"):
 
 
 class ProjectionReplayBudget:
-    def __init__(self, max_mib):
+    def __init__(self, max_mib, *, host=False):
         self.remaining = max_mib * 2**20
+        self.host = host
+
+
+@lru_cache(maxsize=16)
+def _transfer_stream(device):
+    return torch.npu.Stream(device=device)
+
+
+class _HostTensor:
+    def __init__(self, source):
+        self.device = source.device
+        self.prefetched = None
+        self.ready = None
+        if self.device.type == "cpu":
+            self.value = source.detach().clone()
+            return
+        self.value = torch.empty_like(source, device="cpu", pin_memory=True)
+        stream = _transfer_stream(self.device)
+        stream.wait_stream(torch.npu.current_stream(self.device))
+        with torch.npu.stream(stream):
+            self.value.copy_(source.detach(), non_blocking=True)
+            source.record_stream(stream)
+
+    def prefetch(self):
+        if self.device.type == "cpu" or self.prefetched is not None:
+            return
+        # D2H and H2D are ordered on the same transfer stream.
+        stream = _transfer_stream(self.device)
+        with torch.npu.stream(stream):
+            self.prefetched = self.value.to(self.device, non_blocking=True)
+            self.ready = torch.npu.Event()
+            self.ready.record(stream)
+
+    def load(self):
+        if self.device.type == "cpu":
+            return self.value
+        self.prefetch()
+        consumer = torch.npu.current_stream(self.device)
+        consumer.wait_event(self.ready)
+        value = self.prefetched
+        value.record_stream(consumer)
+        self.prefetched = self.ready = None
+        return value
 
 
 class _ProjectionOutput:
@@ -102,7 +161,7 @@ def capture_checkpoint_output(role, output):
     if slot is not None and slot.value is None:
         size = output.numel() * output.element_size()
         if output.is_contiguous() and size <= slot.budget.remaining:
-            slot.value = output.detach()
+            slot.value = _HostTensor(output) if slot.budget.host else output.detach()
             slot.budget.remaining -= size
 
 
@@ -112,7 +171,7 @@ def take_checkpoint_output(role):
     if slot is not None:
         output = slot.value
         slot.value = None
-        return output
+        return output.load() if isinstance(output, _HostTensor) else output
     return None
 
 
@@ -138,9 +197,17 @@ def checkpoint_context(recompute_context, *, omit_terminal_output=False, output_
         token = _terminal_replay.set(terminal_role if omit_terminal_output else False)
         output_token = _replay_output.set(slots)
         try:
+            if slots:
+                for slot in slots.values():
+                    if isinstance(slot.value, _HostTensor):
+                        slot.value.prefetch()
             with _activate(cache), recompute_context():
                 yield
         finally:
+            if slots:
+                for slot in slots.values():
+                    if isinstance(slot.value, _HostTensor):
+                        slot.value.prefetched = slot.value.ready = None
             _replay_output.reset(output_token)
             _terminal_replay.reset(token)
 

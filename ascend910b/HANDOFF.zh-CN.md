@@ -109,3 +109,43 @@ NPUS_PER_NODE=8 python3 -m ascend910b.bench --model 7b --global-batch 32 \
 ```
 
 `previous` 保留上一版的融合算子和 512 MiB 缓存，关闭本轮优化。`fast` 使用本轮默认值。若要只测权重路径，可传 `--projection-checkpoint-layers 0`；若有显存余量，换新目录后传 4 或 8。单测冻结后的 TetraJet 使用 `--recipes tetrajet_v2 --tetra-phase frozen`。比较 summary.json 中的 `seconds`、`backward_seconds`（含重计算）、`tokens_s`、`peak_gib` 与 `speedup_vs_previous`。`forward_seconds` 和 `backward_seconds` 是计算流事件按微批累加、跨 rank 取最大值，再取预热后的中位数。整步另按墙钟时间计入数据准备、同步、裁剪和优化器。910B 的实际收益与可容纳的层数以这些现场数据为准。
+
+## 与 e915879 对照 7B 整步
+
+两权重共享残差现在每对权重用 4 位保存九种配对中的胜者。在同一优化器步内，后续微批及检查点重放直接重建已选的主权重和偏移，仍按原先的舍入规则生成尾部；参数版本变化会使记录失效。以本仓库的 7B 模型为例，128 个投影的配对记录共 1544 MiB，尺度记录约 386 MiB。默认先为全部尺度留足空间，再按投影的前向顺序分配配对记录。
+
+| 每卡权重缓存 | 设备保存配对的投影数 | 按权重元素计的配对覆盖率 |
+| ---: | ---: | ---: |
+| 512 MiB | 11 / 128 | 8.0% |
+| 1024 MiB | 54 / 128 | 41.1% |
+| 2048 MiB | 128 / 128 | 100% |
+
+显存受限时，保留默认 512 MiB，增加 `--host-pair-cache-mib 1536`，设备存下的 11 个投影仍在设备上，其余配对占用约 1421 MiB 锁页主机内存/rank。该配置覆盖全部配对，每次从主机命中都需要传输，整步时间取决于机器的主机到 NPU 带宽。主机缓存默认 0 MiB。
+
+八种方法均支持独立选项 `--host-fc1-cache-mib`。每卡微批 1、序列长 2048 的 7B 单层 FC1 输出是 86 MiB 的 BF16 张量。前向异步拷到锁页主机内存，反向进入该块时预取到设备，执行 FC1 前等待传输完成。已使用逐投影检查点或设备输出缓存的层会跳过。默认布局下，31 个整块检查点可用 2666 MiB/rank 覆盖；8 rank 节点合计约 20.8 GiB 主机内存，另有传输缓冲和训练进程自身开销。建议单独测这个开关，再判断是否和主机配对缓存一起用。
+
+Quartet-II、共享残差、强无残差和全宽残差的 EDEN 在首遍保留 BF16 尺度及精确的二倍 E2M1 数值；末遍缩放时直接使用它们。NVFP4 和 SAR 在反向命中 16×16 尺度时按块转换主权重。共享残差和强无残差的只重建反向权重路径也按块转换。冻结通道的 TetraJet-v2 在仅重建反向权重时按行块拼装 FP32 权重。BF16 使用现有权重缓存预算保留部分大投影的 BF16 副本，每次使用仍向原始 FP32 参数传回梯度；它可能比上一版占用更多实际显存，`--weight-cache-mib 0` 可关闭。
+
+在本机单线程 CPU 上，`python3 -m ascend910b.bench_pair --device cpu` 测得 4096×4096 共享残差投影的一次反向权重重建从 0.976 秒降到 0.525 秒。计入首次搜索和记录，模拟 4 个微批的 4 次前向权重准备与 4 次重建，合计从 9.36 秒降到 6.19 秒。首次准备两组均约 2.6 秒。每项预热一轮，再交替测三轮取中位数，逐元素核对权重；计时不包含投影矩阵乘、通信或优化器。可以用 `--device npu` 在现场复核。两层小模型两微批中，给一个整块检查点复用 FC1 后，八种方法均减少矩阵乘调用，共享残差从 146 次降至 142 次，全宽残差从 168 次降至 162 次。
+
+本机 CPU 数值检查和 15 项针对性回归已通过。八种方法在小模型上各做两次 AdamW 更新、每次累积两个微批，使用相同输入与种子，逐点 loss、更新后的参数和 CPU RNG 状态完全一致。主机缓存的 CPU 测试使用内存副本，设备间传输须在目标机上验收。
+
+先在容器中运行 `python3 -m ascend910b.check --device npu`，其中包含真实的锁页主机内存往返、跨流预取与模型梯度检查。8 卡上先用相同的设备缓存对比两个提交的默认设置。
+
+```bash
+NPUS_PER_NODE=8 python3 -m ascend910b.bench --model 7b --global-batch 32 \
+  --micro-batch 1 --modes e915879 fast --phase-timing --warmup 3 --measure 8 \
+  --out /work/runs/7b-step-default
+```
+
+若要测共享残差全覆盖，再用同样的全局批量、种子和步数，只跑 fast，并复用上一次的对照数据。
+
+```bash
+NPUS_PER_NODE=8 python3 -m ascend910b.bench --model 7b --recipes shared_residual \
+  --global-batch 32 --micro-batch 1 --modes fast --host-pair-cache-mib 1536 \
+  --phase-timing --warmup 3 --measure 8 --out /work/runs/7b-shared-host-pairs
+```
+
+单测 FC1 主机缓存可在第一条命令中添加 `--host-fc1-cache-mib 2666`，使用新输出目录。冻结的 TetraJet 另加 `--recipes tetrajet_v2 --tetra-phase frozen`。四节点 32 卡若要维持每卡累计 4 个微批，改用 global batch 128，并按前文在各节点设置节点号和 rendezvous 地址。比较 summary.json 中的 `seconds`、`backward_seconds`、`tokens_s` 和 `peak_gib`。同批运行两种模式还会给出 `speedup_vs_e915879`。
+
+若内网已有上一版镜像，可只传 `resround-910b-update.tar`。在原架构交付目录解包，按该架构的 SHA256SUMS 验证，再将新的代码包解到训练使用的位置。

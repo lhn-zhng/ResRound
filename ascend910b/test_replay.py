@@ -49,6 +49,25 @@ class ReplayTests(unittest.TestCase):
                                            rtol=0, atol=0)
                 self.assertEqual(cache.used, 4 + weight.numel() // (16 * tile))
 
+    def test_pair_cache_hit_and_version(self):
+        torch.set_num_threads(1)
+        weight = torch.randn(2048, 2048)
+        def projection():
+            return core._projection_weights(weight, "shared_residual", 1, 3, False, True, True)[2]
+        for host in (False, True):
+            with self.subTest(host=host), patch.object(core.ascend, "accelerated", return_value=True), \
+                    patch("h200.recipes.weight_cache.accelerated", return_value=True), \
+                    weight_cache(2, pair_bytes=0 if host else 2**20, host_pair_mib=int(host)):
+                first = projection()
+                with patch.object(core.ascend, "_fit_pairs", side_effect=AssertionError("repeated pair search")):
+                    torch.testing.assert_close(projection(), first, rtol=0, atol=0)
+                cache = active_weight_cache()
+                self.assertEqual((cache.host_pairs if host else cache.pairs).used, 2**20)
+                self.assertEqual(cache.used, 2**18 + 4)
+                weight.mul_(.75)
+                ref = core.ascend.shared_projection(weight.bfloat16(), weight.bfloat16().abs().amax().float(), True)[1]
+                torch.testing.assert_close(projection(), ref, rtol=0, atol=0)
+
     def test_frozen_tetra_gradients(self):
         torch.manual_seed(916)
         layer = tetrajet.TetraLinear(256, 128)
@@ -93,6 +112,7 @@ class ReplayTests(unittest.TestCase):
                 expected = grads(base)
                 # Exercise both whole blocks and mixed block/projection boundaries.
                 fast.projection_checkpoint_layers = 1
+                fast.host_fc1_cache_mib = 1
                 with ExitStack() as ctx:
                     for symbol in ("h200.model.ascend.accelerated", "h200.recipes.weight_cache.accelerated",
                                    "h200.recipes.replay_linear.accelerated"):

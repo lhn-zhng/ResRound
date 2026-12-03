@@ -13,6 +13,10 @@ def replay_optimized(x):
     return accelerated(x) and os.environ.get("ASCEND_REPLAY_OPT", "1") == "1"
 
 
+def step_optimized(x):
+    return replay_optimized(x) and os.environ.get("ASCEND_STEP_OPT", "1") == "1"
+
+
 def e4m3_code(magnitude):
     # Round FP32 to nearest-even, saturating at E4M3FN's last finite code.
     x = magnitude.float().clamp(0, 448).contiguous()
@@ -99,7 +103,13 @@ def row_search(group, scale_global, refit_global, radius, protect_zero, *, recor
     return code.to(torch.int8), scale
 
 
-def fit_chunk(weights, base_codes, scale):
+def _fit_error(values, level, scale):
+    if values.device.type == "cpu":
+        return (values.double() - level.double() * scale.double()).float()
+    return torch.addcmul(values, level, scale, value=-1.)
+
+
+def _fit_pairs(weights, base_codes, scale, record):
     # Each side has three candidates. Decode and compute its residual once,
     # then reuse it across the three candidates on the other side.
     values = weights.float().reshape(*scale.shape[:2], 8, 2)
@@ -109,23 +119,45 @@ def fit_chunk(weights, base_codes, scale):
     for delta in (0, -1, 1):
         level = levels((indices + delta).clamp(-7, 7))
         rounded = level * scale
-        if weights.device.type == "cpu":
-            # Some CPU addcmul kernels round the product before subtraction.
-            err = (values.double() - level.double() * scale.double()).float()
-        else:
-            err = torch.addcmul(values, level, scale, value=-1.)
+        err = _fit_error(values, level, scale)
         candidates.append((rounded.unbind(-1), err.unbind(-1)))
     best = torch.full_like(values[..., 0], torch.inf)
     left = right = offset = best
-    for (ql, _), (el, _) in candidates:
-        for (_, qr), (_, er) in candidates:
+    if record:
+        choice = torch.full_like(best, 15, dtype=torch.uint8)
+    for i, ((ql, _), (el, _)) in enumerate(candidates):
+        for j, ((_, qr), (_, er)) in enumerate(candidates):
             b = .5 * (el + er)
             cost = .25 * (el - er).square() + .025 * b.square()
             win = cost < best
             left, right = torch.where(win, ql, left), torch.where(win, qr, right)
             offset = torch.where(win, b, offset)
+            if record:
+                choice = torch.where(win, 4 * i + j, choice)
             best = torch.minimum(best, cost)
-    return torch.stack((left, right), -1).reshape_as(weights), offset.flatten(1)
+    packed = None
+    if record:
+        nibble = choice.reshape(weights.size(0), -1, 2).int()
+        packed = (nibble[..., 0] | (nibble[..., 1] << 4)).to(torch.uint8)
+    return torch.stack((left, right), -1).reshape_as(weights), offset.flatten(1), packed
+
+
+def fit_chunk(weights, base_codes, scale):
+    return _fit_pairs(weights, base_codes, scale, False)[:2]
+
+
+def _replay_pairs(weights, base_codes, scale, packed):
+    byte = packed.int()
+    pair = torch.stack((byte & 15, byte >> 4), -1).reshape(*scale.shape[:2], 8)
+    sides = torch.stack((pair >> 2, pair & 3), -1)
+    delta = (sides >> 1) - (sides & 1)
+    level = levels((base_codes.int().reshape_as(delta) + delta).clamp(-7, 7))
+    scale = scale.unsqueeze(-1)
+    error = _fit_error(weights.float().reshape_as(level), level, scale)
+    offset = .5 * (error[..., 0] + error[..., 1])
+    # The reference keeps infinity when no candidate beats its initial cost.
+    main = (level * scale).masked_fill((pair == 15).unsqueeze(-1), torch.inf)
+    return main.reshape_as(weights), offset.masked_fill(pair == 15, torch.inf).flatten(1)
 
 
 def tetra_noise(z, seed):
@@ -140,24 +172,29 @@ def tetra_noise(z, seed):
     return torch.stack(samples, -1).reshape_as(z)
 
 
-def eden_estimate(group):
+def eden_estimate(group, compact=False):
     initial = group.abs().amax(-1, keepdim=True) * (((17. / 16) * .93) / 6.)
     base = (initial.contiguous().view(torch.int32) & ~((1 << 19) - 1)).view(torch.float32)
     norm = group / base.clamp_min(1e-35)
     c = codes(norm)
-    dot = (norm * levels(c)).sum(-1, keepdim=True)
+    decoded = levels(c)
+    dot = (norm * decoded).sum(-1, keepdim=True)
     corr = torch.where(dot == 0, 1., norm.square().sum(-1, keepdim=True) / dot.clamp_min(1e-35))
-    return c.to(torch.int8), (base * corr).bfloat16().float()
+    scale = (base * corr).bfloat16()
+    if compact:
+        return (2 * decoded).to(torch.int8), scale
+    return c.to(torch.int8), scale.float()
 
 
-def eden_decode(code, scales, tensor_scale, noise):
-    target = scales / tensor_scale.clamp_min(1e-35)
+def eden_decode(code, scales, tensor_scale, noise, compact=False):
+    target = scales.float() / tensor_scale.clamp_min(1e-35)
     bits = target.contiguous().view(torch.int32)
     mask = (1 << 20) - 1
     upper = (bits & mask) > noise
     rounded = torch.where(upper, bits | mask, bits & ~mask).view(torch.float32)
     micro = e4m3_value(e4m3_code(torch.where((target >= .015625) & (target <= 448), rounded, target)))
-    return (levels(code) * (micro * tensor_scale)).bfloat16()
+    decoded = code.float() * .5 if compact else levels(code)
+    return (decoded * (micro * tensor_scale)).bfloat16()
 
 
 def tetra_chunk(groups, noise):
@@ -202,9 +239,9 @@ def butterfly(x, signed_first_column, order):
     return work.reshape_as(x)
 
 
-def rotated_estimate(x, first_column, order):
+def rotated_estimate(x, first_column, order, compact=False):
     rotated = butterfly(x, first_column, order)
-    return eden_estimate(rotated.reshape(x.size(0), -1, 16))
+    return eden_estimate(rotated.reshape(x.size(0), -1, 16), compact)
 
 
 def graph_enabled(x):
@@ -282,9 +319,13 @@ def tetra_rotated_bf16(matrix, seed):
 
 
 def _shared_from_primary(weight, code, scale, global_scale, wide_global, effective_only, forward_only=False):
-    rows, width = weight.shape
     micro = e4m3_value(e4m3_code(scale / global_scale.clamp_min(1e-35)))
     main, offset = fit_chunk(weight, code, micro * wide_global)
+    return _shared_outputs(main, offset, wide_global, effective_only, forward_only)
+
+
+def _shared_outputs(main, offset, wide_global, effective_only, forward_only):
+    rows, width = main.shape
     main = main.bfloat16()
     residual = (offset.bfloat16() * 2).float().reshape(rows, -1, 16)
     tail_code, tail_scale = block_quantize(residual, wide_global, 1, True, None)
@@ -300,7 +341,9 @@ def _shared_chunk(weight, global_scale, wide_global, effective_only, forward_onl
     return _shared_from_primary(weight, code, scale, global_scale, wide_global, effective_only, forward_only)
 
 
-def _planned_chunk(weight, plan, global_scale, refit_global, shared, effective_only, forward_only=False):
+def _planned_chunk(weight, plan, global_scale, refit_global, shared, effective_only, forward_only=False,
+                   pairs=None, record_pairs=False):
+    weight = weight.bfloat16()
     groups = weight.float().reshape(weight.size(0), -1, 16)
     if plan is None:
         code, scale, recorded = row_search(groups, global_scale, refit_global, 3, False, record=True)
@@ -311,15 +354,23 @@ def _planned_chunk(weight, plan, global_scale, refit_global, shared, effective_o
         divisor = torch.where(encoded >= 128, scale, micro * refit_global)
         code = codes(groups * divisor.clamp_min(1e-35).reciprocal()).to(torch.int8)
         recorded = None
-    if shared:
+    choices = None
+    if shared and (record_pairs or pairs is not None):
+        micro = e4m3_value(e4m3_code(scale / global_scale.clamp_min(1e-35)))
+        if record_pairs:
+            main, offset, choices = _fit_pairs(weight, code, micro * refit_global, True)
+        else:
+            main, offset = _replay_pairs(weight, code, micro * refit_global, pairs)
+        primary, effective = _shared_outputs(main, offset, refit_global, effective_only, forward_only)
+    elif shared:
         primary, effective = _shared_from_primary(weight, code, scale, global_scale, refit_global, effective_only, forward_only)
     else:
         primary = (levels(code) * scale).reshape_as(weight).bfloat16()
         effective = None
-    return primary, effective, recorded
+    return primary, effective, recorded, choices
 
 
-def planned_projection(weight, peak, plan, shared, effective_only, forward_only=False):
+def planned_projection(weight, peak, plan, shared, effective_only, forward_only=False, *, pairs=None, record_pairs=False):
     """Record or replay the winning scale for every group; the master is version-checked by the caller."""
     rows, width = weight.shape
     global_scale = peak / peak.new_tensor(2688.)
@@ -333,8 +384,12 @@ def planned_projection(weight, peak, plan, shared, effective_only, forward_only=
     op = chunk_operator(_planned_chunk, weight)
     for start in range(0, rows, step):
         block = slice(start, start + step)
-        part, rounded, new_codes = op(weight[block], None if plan is None else plan[block],
-                                      global_scale, refit_global, shared, effective_only, forward_only)
+        saved = None if pairs is None or record_pairs else pairs[block]
+        part, rounded, new_codes, choices = op(weight[block], None if plan is None else plan[block],
+                                               global_scale, refit_global, shared, effective_only, forward_only,
+                                               saved, record_pairs)
+        if record_pairs:
+            pairs[block] = choices
         if primary is not None:
             primary[block] = part
         if effective is not None:
@@ -366,7 +421,7 @@ def shared_projection(weight, peak, effective_only, forward_only=False):
 
 
 def _tile_weight_chunk(weight, global_scale, stored):
-    blocks = weight.float().reshape(weight.size(0) // 16, 16, weight.size(1) // 16, 16)
+    blocks = weight.bfloat16().float().reshape(weight.size(0) // 16, 16, weight.size(1) // 16, 16)
     if stored is None:
         peak = blocks.abs().amax(-1).amax(1)
         stored = e4m3_code(peak / (6 * global_scale.clamp_min(1e-35))).to(torch.uint8)

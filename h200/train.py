@@ -39,6 +39,10 @@ def arguments():
                    help="use deterministic PyTorch algorithms for paired numerical checks")
     p.add_argument("--weight-cache-mib", type=int, default=0,
                    help="per-GPU cap for reusing deterministic projection weights within one training step")
+    p.add_argument("--host-pair-cache-mib", type=int, default=0,
+                   help="per-rank pinned host memory for shared-residual pair choices beyond the device cache")
+    p.add_argument("--host-fc1-cache-mib", type=int, default=0,
+                   help="per-rank pinned host memory for reusing BF16 FC1 outputs during Ascend replay")
     p.add_argument("--replay-output-cache-mib", type=int, default=0,
                    help="per-rank budget for retaining FC1 outputs instead of replaying projection GEMMs")
     p.add_argument("--replay-qkv-cache-mib", type=int, default=0,
@@ -187,8 +191,15 @@ def run():
         raise ValueError("--benchmark-frozen-tetra requires a TetraJet benchmark")
     if args.benchmark_only and args.resume:
         raise ValueError("Use a fresh output directory for a benchmark")
-    if min(args.replay_output_cache_mib, args.replay_qkv_cache_mib) < 0:
+    if min(args.replay_output_cache_mib, args.replay_qkv_cache_mib, args.host_fc1_cache_mib, args.host_pair_cache_mib) < 0:
         raise ValueError("Checkpoint output cache budgets must be nonnegative")
+    if args.host_pair_cache_mib and (args.device != "npu" or args.model != "7b" or args.recipe != "shared_residual"
+                                     or not args.weight_cache_mib or os.environ.get("ASCEND_STEP_OPT", "1") != "1"
+                                     or os.environ.get("ASCEND_REPLAY_OPT", "1") != "1"
+                                     or os.environ.get("ASCEND_ACCEL", "1") != "1"):
+        raise ValueError("--host-pair-cache-mib requires accelerated 7B shared residual and a weight cache")
+    if args.host_fc1_cache_mib and (args.device != "npu" or os.environ.get("ASCEND_ACCEL", "1") != "1"):
+        raise ValueError("--host-fc1-cache-mib requires accelerated NPU training")
     if args.weight_cache_mib < 0:
         raise ValueError("--weight-cache-mib must be nonnegative")
     if args.deterministic:
@@ -204,8 +215,8 @@ def run():
         if args.recipe not in npu_recipes:
             raise ValueError(f"910B recipes: {', '.join(npu_recipes)}")
         if any(os.environ.get(key, default) not in ("0", "1")
-               for key, default in (("ASCEND_ACCEL", "1"), ("ASCEND_GRAPH", "0"), ("ASCEND_REPLAY_OPT", "1"))):
-            raise ValueError("ASCEND_ACCEL, ASCEND_GRAPH and ASCEND_REPLAY_OPT accept 0 or 1")
+               for key, default in (("ASCEND_ACCEL", "1"), ("ASCEND_GRAPH", "0"), ("ASCEND_REPLAY_OPT", "1"), ("ASCEND_STEP_OPT", "1"))):
+            raise ValueError("ASCEND_ACCEL, ASCEND_GRAPH, ASCEND_REPLAY_OPT and ASCEND_STEP_OPT accept 0 or 1")
     device = torch.device(args.device, local) if args.device != "cpu" else torch.device("cpu")
     if device.type == "cuda":
         torch.cuda.set_device(device)
@@ -304,7 +315,7 @@ def run():
                             recompute_attention_layers=args.recompute_attention_layers,
                             replay_output_cache_mib=args.replay_output_cache_mib,
                             replay_qkv_cache_mib=args.replay_qkv_cache_mib,
-                            projection_checkpoint_layers=projection_layers)
+                            projection_checkpoint_layers=projection_layers, host_fc1_cache_mib=args.host_fc1_cache_mib)
     if args.init_hf and not args.resume:
         if args.model != "7b":
             raise ValueError("--init-hf is for the matching Llama-2 7B architecture")
@@ -370,11 +381,19 @@ def run():
     platform_info = {}
     if device.type == "npu":
         platform_info.update(torch_npu=str(torch_npu.__version__), npu_model=torch.npu.get_device_name(local),
-                             ascend_replay_opt=os.environ.get("ASCEND_REPLAY_OPT", "1"))
+                             ascend_replay_opt=os.environ.get("ASCEND_REPLAY_OPT", "1"),
+                             ascend_step_opt=os.environ.get("ASCEND_STEP_OPT", "1"))
         kernel_mode = "npu_bf16" if args.recipe == "bf16" else "npu_software_qdq"
+    pair_bytes = 0
+    from ascend910b.ops import step_optimized
+    if args.model == "7b" and args.recipe == "shared_residual" and step_optimized(net.embedding.weight):
+        reserved = sum(layer.impl.weight.numel() // 16 + 4 for block in net.blocks
+                       for layer in (block.qkv, block.proj, block.fc1, block.fc2))
+        pair_bytes = max(0, args.weight_cache_mib * 2**20 - reserved)
     record(dict(event="start", backend="bf16_matmul_qdq", quantization_kernels=kernel_mode,
                 rank_count=world, device=str(device), weight_cache_mib=args.weight_cache_mib,
-                replay_output_cache_mib=args.replay_output_cache_mib,
+                replay_output_cache_mib=args.replay_output_cache_mib, host_fc1_cache_mib=args.host_fc1_cache_mib,
+                pair_cache_device_bytes=pair_bytes, host_pair_cache_mib=args.host_pair_cache_mib,
                 replay_qkv_cache_mib=args.replay_qkv_cache_mib,
                 torch=str(torch.__version__), parameters=sum(p.numel() for p in net.parameters()),
                 start=start, **platform_info, **signature))
@@ -395,7 +414,7 @@ def run():
             group["lr"] = lr
         optimizer.zero_grad(set_to_none=True)
         loss_sum = torch.zeros((), device=device)
-        with weight_cache(args.weight_cache_mib):
+        with weight_cache(args.weight_cache_mib, pair_bytes=pair_bytes, host_pair_mib=args.host_pair_cache_mib):
             for micro in range(accum):
                 offset = (step - 1) * batch + (micro * world + rank) * args.micro_batch
                 x, y = train.batch(offset, args.micro_batch, device)

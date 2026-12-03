@@ -353,13 +353,14 @@ def _eden(x, seed):
         with torch.cuda.device(x.device):
             return eden(x, seed)
     codes = torch.empty_like(x,dtype=torch.int8)
-    scales = torch.empty((rows,width//16,1),device=x.device,dtype=torch.float32)
+    compact = ascend.step_optimized(x)
+    scales = x.new_empty((rows,width//16,1), dtype=torch.bfloat16 if compact else torch.float32)
     step = max(1,2**20//width)
     for start in range(0,rows,step):
         block = slice(start,start+step)
         group = x[block].reshape(-1,width//16,16)
-        if x.device.type == "npu":
-            c, scales[block] = ascend.chunk_operator(ascend.eden_estimate, x)(group)
+        if x.device.type == "npu" or compact:
+            c, scales[block] = ascend.chunk_operator(ascend.eden_estimate, x)(group, compact)
             codes[block] = c.reshape(-1, width)
             continue
         initial = group.abs().amax(-1,keepdim=True)*(((17./16)*.93)/6.)
@@ -371,13 +372,13 @@ def _eden(x, seed):
         scales[block] = (base*correction).bfloat16()
         codes[block] = c.reshape(-1,width)
 
-    return _finish_eden(codes, scales, seed, step)
+    return _finish_eden(codes, scales, seed, step, compact)
 
 
-def _finish_eden(codes, scales, seed, step):
+def _finish_eden(codes, scales, seed, step, compact=False):
     rows, width = codes.shape
     device = codes.device
-    tensor_scale = scales.amax()/256
+    tensor_scale = scales.amax().float()/256
     groups = width // 16
     noise = (ascend.eden_thresholds(seed, groups, device) if groups >= 128 and ascend.accelerated(codes)
              else _scale_thresholds(seed, groups, device))
@@ -385,10 +386,10 @@ def _finish_eden(codes, scales, seed, step):
     out = torch.empty_like(codes,dtype=torch.bfloat16)
     for start in range(0,rows,step):
         block = slice(start,start+step)
-        if device.type == "npu":
+        if device.type == "npu" or compact:
             out[block] = ascend.chunk_operator(ascend.eden_decode, codes)(
                 codes[block].reshape(-1, width//16, 16), scales[block], tensor_scale,
-                noise[rowsel[block]].unsqueeze(-1)).reshape(-1, width)
+                noise[rowsel[block]].unsqueeze(-1), compact).reshape(-1, width)
             continue
         target = scales[block]/tensor_scale.clamp_min(1e-35)
         bits = target.view(torch.int32)
@@ -407,7 +408,8 @@ def _rotated_eden(x, matrix, seed):
         rows, cols = x.shape
         width = math.ceil(cols / size) * size
         codes = x.new_empty((rows, width), dtype=torch.int8)
-        scales = x.new_empty((rows, width // 16, 1), dtype=torch.float32)
+        compact = ascend.step_optimized(x)
+        scales = x.new_empty((rows, width // 16, 1), dtype=torch.bfloat16 if compact else torch.float32)
         order = ascend.hadamard_order(size, x.device)
         first = matrix[:, 0].contiguous()
         op = ascend.chunk_operator(ascend.rotated_estimate, x)
@@ -416,14 +418,14 @@ def _rotated_eden(x, matrix, seed):
             block = slice(start, start + step)
             values = x[block] if width == cols else F.pad(x[block], (0, width-cols))
             if ascend.graph_enabled(x):
-                c, scales[block] = op(values, first, order)
+                c, scales[block] = op(values, first, order, compact)
             else:
                 # Keep eager matmul and its reduction order. Only the row range changes.
                 rotated = _apply_rotation(values, matrix)
-                c, scales[block] = ascend.eden_estimate(rotated.reshape(values.size(0), -1, 16))
+                c, scales[block] = ascend.eden_estimate(rotated.reshape(values.size(0), -1, 16), compact)
                 del rotated
             codes[block] = c.flatten(1)
-        return _finish_eden(codes, scales, seed, step)
+        return _finish_eden(codes, scales, seed, step, compact)
     if x.is_cuda:
         from .rotation_cuda import supported, rotate
         if supported(x, matrix.shape[0]):
@@ -492,8 +494,13 @@ def te_backward(g, x, w, *, weight_t=None):
         if ascend.accelerated(w):
             # Max and deterministic element rounding in square tiles commute with transpose.
             from .weight_cache import active_weight_cache
-            master = w.bfloat16()
-            projection = _cached_tile_weight(w, master, active_weight_cache())
+            cache = active_weight_cache()
+            stored = cache.get(w, "nvfp4_16x16_scales") if cache is not None and ascend.step_optimized(w) else None
+            if stored is not None:
+                projection = ascend.tiled_weight(w, *stored)[0]
+            else:
+                master = w.bfloat16()
+                projection = _cached_tile_weight(w, master, cache)
             if projection is None:
                 projection = quantize(master, tile=16, metadata=False).value
             weight_t = projection.T
@@ -532,7 +539,6 @@ def _projection_weights(weight, recipe, tile, radius, use_packed, needs_master, 
         cached = cache.get(weight, recipe)
         if cached is not None:
             return cached
-    master = weight.bfloat16()
     shared = recipe == "shared_residual"
     # A byte per row-16 group can cover all 7B projections within the normal step cache.
     use_plan = (radius == 3 and tile == 1 and weight.shape[1] % 32 == 0 and cache is not None
@@ -540,6 +546,9 @@ def _projection_weights(weight, recipe, tile, radius, use_packed, needs_master, 
     plan_key = ("row16_scale", radius)
     retained = cache.get(weight, plan_key) if use_plan else None
     use_plan = use_plan and (retained is not None or cache.fits(weight, weight.numel() // 16 + 4))
+    stream_master = (retained is not None and replay_only and recipe in ("shared_residual", "strong_no_residual")
+                     and ascend.step_optimized(weight))
+    master = weight if stream_master else weight.bfloat16()
     peak = retained[0] if retained is not None else (_absolute_max(master) if shared or use_plan else None)
     # Checkpoint will discard the saved value. Keep full operands only if the step cache can reuse them.
     forward_only = (recipe in ("shared_residual", "dense_residual") and defers_backward_weights()
@@ -549,8 +558,21 @@ def _projection_weights(weight, recipe, tile, radius, use_packed, needs_master, 
     if tile_weight is not None:
         projection = tile_weight
     elif use_plan:
+        pair_cache = cache.pairs if shared else None
+        entry = pair_cache.get(weight, recipe) if pair_cache is not None else None
+        size = weight.numel() // 4
+        if shared and entry is None and (pair_cache is None or not pair_cache.fits(weight, size)):
+            pair_cache = cache.host_pairs
+            entry = pair_cache.get(weight, recipe) if pair_cache is not None else None
+        record_pairs = entry is None and pair_cache is not None and pair_cache.fits(weight, size)
+        pairs = entry[0] if entry is not None else None
+        if record_pairs:
+            pairs = weight.new_empty((weight.size(0), weight.size(1) // 4), dtype=torch.uint8)
         projection, effective, encoded = ascend.planned_projection(
-            master, peak, None if retained is None else retained[1], shared, replay_only, forward_only)
+            master, peak, None if retained is None else retained[1], shared, replay_only, forward_only,
+            pairs=pairs, record_pairs=record_pairs)
+        if record_pairs:
+            pair_cache.put(weight, recipe, (pairs,))
         if encoded is not None:
             cache.put(weight, plan_key, (peak, encoded))
     elif shared and ascend.accelerated(weight):
@@ -584,7 +606,7 @@ def _projection_weights(weight, recipe, tile, radius, use_packed, needs_master, 
         bytes_per_element = 4 if recipe == "nvfp4" else 6
         if cache.fits(weight, weight.numel() * bytes_per_element):
             weight_t = quantize(master.T, tile=16, metadata=False).value
-    result = projection, tail, effective, master if needs_master else None, weight_t
+    result = projection, tail, effective, master if needs_master and not stream_master else None, weight_t
     if cache is not None and not replay_only and not use_plan and not forward_only:
         # Leave space for the compact tile scales of later 7B blocks.
         if tile_weight is None or cache.fits(weight, (2 + 2 * needs_master) * weight.numel() + 32 * 2**20):
