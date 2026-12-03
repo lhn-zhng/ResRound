@@ -29,7 +29,7 @@ def check(device, backend):
     cpu = torch.randn(80, 272, generator=rng)
     src = cpu.to(device)
     scale = src.abs().amax() / 2688
-    byte = torch.arange(256, dtype=torch.uint8, device=device)
+    byte = torch.arange(256, dtype=torch.uint8).to(device)
     levels = torch.arange(127, dtype=torch.uint8).view(torch.float8_e4m3fn).float()
     mid = (levels[:-1] + levels[1:]) * .5
     micro = torch.cat((mid, mid.nextafter(torch.zeros_like(mid)), mid.nextafter(torch.full_like(mid, 449)), levels)).to(device)

@@ -108,8 +108,8 @@ def tiled_weight(weight, scale, plan, record, cast_master):
     result = torch.empty_like(weight, dtype=torch.bfloat16)
     saved = weight.new_empty((rows // 16, cols // 16), dtype=torch.uint8) if record and plan is None else None
     target = plan if plan is not None else saved
-    grid = (rows // 16 * triton.cdiv(cols, 256),)
-    _tile_kernel[grid](weight, scale, target if target is not None else result, result, cols, 256,
+    grid = (rows // 16 * triton.cdiv(cols, 128),)
+    _tile_kernel[grid](weight, scale, target if target is not None else result, result, cols, 128,
                        plan is not None, saved is not None, cast_master)
     return result, saved
 
@@ -119,3 +119,66 @@ def row_values(raw, scale, inherited, noise, *, out=None):
     _row_kernel[(triton.cdiv(raw.numel(), 1024),)](raw, scale, noise if noise is not None else result,
                                                    result, raw.numel(), 1024, inherited, noise is not None)
     return result
+
+
+@triton.jit
+def _rht16_kernel(X, Signs, Y, Repair, CHANNELS: tl.constexpr, TOKENS: tl.constexpr,
+                  C: tl.constexpr):
+    pid = tl.program_id(0)
+    group = pid // tl.cdiv(CHANNELS, C)
+    col = pid % tl.cdiv(CHANNELS, C) * C + tl.arange(0, C)
+    lane = tl.arange(0, 16)
+    src = (group * 16 + lane[None, :]) * CHANNELS + col[:, None]
+    x = tl.load(X + src, col[:, None] < CHANNELS, 0.).to(tl.float32)
+    bits = x.to(tl.int32, bitcast=True) & 0x7fffffff
+    exp = bits >> 23
+    hi = tl.max(exp, 1)
+    lo = tl.min(tl.where(bits == 0, 255, exp), 1)
+    # 8 significant bits in BF16 + 12 bits of exponent spread + 4 bits
+    # for 16 summands fit in FP32. Exclude the overflow/underflow fringes.
+    unsafe = (hi - lo > 12) | (lo < 8) | (hi > 248)
+    dest_group = col * (TOKENS // 16) + group
+    tl.store(Repair + dest_group, unsafe, col < CHANNELS)
+    v = x * tl.load(Signs + lane)[None, :].to(tl.float32)
+    for k in tl.static_range(4):
+        span = 1 << k
+        partner = tl.gather(v, tl.broadcast_to((lane ^ span)[None, :], (C, 16)), 1)
+        v = tl.where((lane & span)[None, :] == 0, v + partner, partner - v)
+    tl.store(Y + dest_group[:, None] * 16 + lane[None, :], v, col[:, None] < CHANNELS)
+
+
+@triton.jit
+def _absmax_kernel(X, Peaks, N: tl.constexpr, B: tl.constexpr):
+    i = tl.program_id(0) * B + tl.arange(0, B)
+    values = tl.load(X + i, i < N, 0).to(tl.float32)
+    # Match torch.amax's propagation of NaNs.
+    peak = tl.max(tl.abs(values), 0)
+    peak = tl.where(tl.max((values != values).to(tl.int32), 0) > 0, float("nan"), peak)
+    tl.store(Peaks + tl.program_id(0), peak)
+
+
+def absmax(x):
+    n = x.numel()
+    parts = torch.empty(triton.cdiv(n, 2048), device=x.device, dtype=torch.float32)
+    _absmax_kernel[(parts.numel(),)](x, parts, n, 2048)
+    return parts.amax()
+
+
+def rotate_transpose(x, matrix):
+    """Input is a transposed contiguous BF16 [tokens, channels] matrix."""
+    channels, tokens = x.shape
+    groups = tokens // 16
+    output = torch.empty((channels, tokens), device=x.device, dtype=torch.bfloat16)
+    repair = torch.empty((channels * groups,), device=x.device, dtype=torch.bool)
+    _rht16_kernel[(groups * triton.cdiv(channels, 32),)](
+        x, matrix[:, 0].contiguous(), output, repair, channels, tokens, 32)
+    indices = repair.nonzero().flatten()
+    if indices.numel():
+        original = x.view(channels, groups, 16)
+        with torch.autocast(x.device.type, enabled=False):
+            basis = matrix.float()
+            for ids in indices.split(8192):
+                values = original[ids // groups, ids % groups].float()
+                corrected = (values @ basis).bfloat16()
+                output.view(-1, 16).index_copy_(0, ids, corrected)
+    return output

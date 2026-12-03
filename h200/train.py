@@ -39,6 +39,7 @@ def arguments():
                    help="use deterministic PyTorch algorithms for paired numerical checks")
     p.add_argument("--weight-cache-mib", type=int, default=0,
                    help="per-GPU cap for reusing deterministic projection weights within one training step")
+    p.add_argument("--stage-adam-mib", type=int, default=0, help="per-rank host budget for inactive AdamW moments")
     p.add_argument("--host-pair-cache-mib", type=int, default=0,
                    help="per-rank pinned host memory for shared-residual pair choices beyond the device cache")
     p.add_argument("--host-fc1-cache-mib", type=int, default=0,
@@ -52,6 +53,7 @@ def arguments():
     p.add_argument("--seed", type=int)
     p.add_argument("--resume", action="store_true", help="resume most recent completed checkpoint")
     p.add_argument("--init-hf", type=Path, help="local Llama-2 7B HF weights, for continued pretraining")
+    p.add_argument("--trace-memory", action="store_true", help="write rank-local NPU allocator samples during the step")
     p.add_argument("--benchmark-only", action="store_true",
                    help="record training steps in a fresh timing directory, without checkpoint or validation I/O")
     p.add_argument("--benchmark-frozen-tetra", action="store_true",
@@ -248,6 +250,8 @@ def run():
         raise ValueError("--host-pair-cache-mib requires accelerated 7B shared residual and a weight cache")
     if (args.host_fc1_cache_mib or args.host_qkv_cache_mib) and (args.device != "npu" or os.environ.get("ASCEND_ACCEL", "1") != "1"):
         raise ValueError("Host activation caches require accelerated NPU training")
+    if args.stage_adam_mib < 0:
+        raise ValueError("--stage-adam-mib must be nonnegative")
     if args.weight_cache_mib < 0:
         raise ValueError("--weight-cache-mib must be nonnegative")
     if args.deterministic:
@@ -262,6 +266,8 @@ def run():
         from ascend910b import RECIPES as npu_recipes
         if args.recipe not in npu_recipes:
             raise ValueError(f"910B recipes: {', '.join(npu_recipes)}")
+        if os.environ.get("ASCEND_TE_RHT", "mm") not in ("mm", "butterfly"):
+            raise ValueError("ASCEND_TE_RHT must be mm or butterfly")
         if os.environ.get("ASCEND_QDQ", "direct") not in ("reference", "direct", "triton"):
             raise ValueError("ASCEND_QDQ must be reference, direct, or triton")
         for key in ("ASCEND_ACCEL", "ASCEND_GRAPH", "ASCEND_REPLAY_OPT", "ASCEND_STEP_OPT", "ASCEND_BACKWARD_OPT"):
@@ -416,6 +422,9 @@ def run():
     from ascend910b.ops import accelerated
     if accelerated(net.embedding.weight):
         options["foreach"] = True
+    if args.stage_adam_mib:
+        from ascend910b.staged_adamw import StagedAdamW
+        optimizer_class = StagedAdamW
     if world > 1:
         from torch.distributed.optim import ZeroRedundancyOptimizer
         # Broadcast one contiguous weight shard per owner in the non-DDP modes.
@@ -424,6 +433,8 @@ def run():
                                             parameters_as_bucket_view=shard_views, **options)
     else:
         optimizer = optimizer_class(groups, **options)
+    if args.stage_adam_mib:
+        (optimizer.optim if world > 1 else optimizer).configure_staging(args.stage_adam_mib)
     owners = GradientOwners(net, optimizer.optim) if world > 1 and args.grad_sync == "owner" else None
     overlap = OverlapGradients(net, world, owners) if world > 1 and args.grad_sync in ("overlap", "owner") else None
     if restored:
@@ -447,7 +458,7 @@ def run():
     platform_info = {}
     if device.type == "npu":
         from ascend910b.ops import qdq_mode
-        platform_info.update(ascend_qdq=qdq_mode(net.embedding.weight), torch_npu=str(torch_npu.__version__), npu_model=torch.npu.get_device_name(local),
+        platform_info.update(ascend_te_rht=os.environ.get("ASCEND_TE_RHT", "mm"), ascend_qdq=qdq_mode(net.embedding.weight), torch_npu=str(torch_npu.__version__), npu_model=torch.npu.get_device_name(local),
                              ascend_replay_opt=os.environ.get("ASCEND_REPLAY_OPT", "1"),
                              ascend_step_opt=os.environ.get("ASCEND_STEP_OPT", "1"),
                              ascend_backward_opt=os.environ.get("ASCEND_BACKWARD_OPT", "1"))
@@ -459,7 +470,8 @@ def run():
                        for layer in (block.qkv, block.proj, block.fc1, block.fc2))
         pair_bytes = max(0, args.weight_cache_mib * 2**20 - reserved)
     record(dict(event="start", backend="bf16_matmul_qdq", quantization_kernels=kernel_mode,
-                rank_count=world, device=str(device), weight_cache_mib=args.weight_cache_mib,
+                rank_count=world, device=str(device), staged_adam_bytes=getattr(optimizer.optim if world > 1 else optimizer, "staged_bytes", 0),
+                weight_cache_mib=args.weight_cache_mib,
                 replay_output_cache_mib=args.replay_output_cache_mib, host_fc1_cache_mib=args.host_fc1_cache_mib,
                 host_qkv_cache_mib=args.host_qkv_cache_mib, pair_cache_device_bytes=pair_bytes,
                 host_pair_cache_mib=args.host_pair_cache_mib,
@@ -474,9 +486,18 @@ def run():
     if device.type == "npu" and args.benchmark_only and os.environ.get("ASCEND_PHASE_TIMING") == "1":
         phase_events = [[torch.npu.Event(enable_timing=True) for _ in range(3)] for _ in range(accum)]
     profile_step = int(os.environ.get("ASCEND_QDQ_PROFILE_STEP", 0)) if device.type == "npu" and args.benchmark_only else 0
+    trace_memory = args.trace_memory and device.type == "npu"
+    def memory_sample(stage, micro=None):
+        sample = dict(step=step, stage=stage, micro=micro, allocated=torch.npu.memory_allocated(device),
+                      reserved=torch.npu.memory_reserved(device), peak=torch.npu.max_memory_allocated(device))
+        with (output / f"memory-rank-{rank:04d}.jsonl").open("a") as f:
+            f.write(json.dumps(sample) + "\n")
+
     for step in range(start + 1, end + 1):
         if device.type == "npu":
             torch.npu.synchronize(device)
+        if trace_memory:
+            memory_sample("step_start")
         tick = time.monotonic()
         lr = 3e-4 * step / warmup if step <= warmup else minimum + .5 * (3e-4 - minimum) * (
             1 + math.cos(math.pi * (step - warmup) / max(1, steps - warmup)))
@@ -498,6 +519,8 @@ def run():
                 elif micro + 1 == accum and overlap is not None:
                     ctx = overlap.final_microbatch()
                 with ctx:
+                    if trace_memory:
+                        memory_sample("before_forward", micro)
                     # Each BF16 projection is used once in the forward.
                     # AMP's cast cache would retain another copy of the model.
                     if phase is not None:
@@ -510,7 +533,11 @@ def run():
                         phase_events[micro][1].record()
                     if phase is not None:
                         phase["name"] = "backward"
+                    if trace_memory:
+                        memory_sample("before_backward", micro)
                     (loss / accum).backward()
+                    if trace_memory:
+                        memory_sample("after_backward", micro)
                     if phase_events:
                         phase_events[micro][2].record()
                 loss_sum += loss.detach() / accum
@@ -520,7 +547,11 @@ def run():
             torch.nn.utils.clip_grad_norm_(net.parameters(), 1., error_if_nonfinite=True)
         else:
             owners.clip()
+        if trace_memory:
+            memory_sample("before_adamw")
         optimizer.step()
+        if trace_memory:
+            memory_sample("after_adamw")
         if args.recipe in {"tetrajet_v2", "awr", "sar_awr"}:
             from .recipes.baselines import after_optimizer_step
             after_optimizer_step(net, optimizer, step)

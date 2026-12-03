@@ -36,6 +36,8 @@ def main():
     p.add_argument("--global-batch", type=int, required=True)
     p.add_argument("--data", type=Path)
     p.add_argument("--weight-cache-mib", type=int, default=512)
+    p.add_argument("--stage-adam-mib", type=int, default=0)
+    p.add_argument("--te-rht", choices=("mm", "butterfly"), default="mm")
     p.add_argument("--recompute-layers", type=int)
     p.add_argument("--projection-checkpoint-layers", type=int)
     p.add_argument("--split-checkpoint-layers", type=int)
@@ -43,6 +45,7 @@ def main():
     p.add_argument("--host-pair-cache-mib", type=int, default=0)
     p.add_argument("--host-fc1-cache-mib", type=int, default=0)
     p.add_argument("--phase-timing", action="store_true", help="record forward and backward device events")
+    p.add_argument("--trace-memory", action="store_true")
     p.add_argument("--profile-qdq", action="store_true",
                    help="profile quantization on rank 0 in one extra step after timing")
     args = p.parse_args()
@@ -59,6 +62,7 @@ def main():
                        ASCEND_GRAPH=str(int(mode == "graph")), ASCEND_REPLAY_OPT=str(int(mode in ("e915879", "9a04f7c", "50cdb3c", "fast", "triton", "graph"))),
                        ASCEND_STEP_OPT=str(int(mode in ("9a04f7c", "50cdb3c", "fast", "triton", "graph"))),
                        ASCEND_BACKWARD_OPT=str(int(mode in ("50cdb3c", "fast", "triton", "graph"))),
+                       ASCEND_TE_RHT=args.te_rht if mode == "triton" else "mm",
                        ASCEND_QDQ=({"fast": "direct", "triton": "triton"}.get(mode, "reference")),
                        ASCEND_PHASE_TIMING=str(int(args.phase_timing)), PYTHON=sys.executable)
             n = args.warmup + args.measure
@@ -67,8 +71,11 @@ def main():
             cmd = ["bash", str(root/"ascend910b/launch.sh"), "--model", args.model, "--recipe", recipe,
                    "--out", str(case), "--benchmark-only", "--steps", str(max(4000, stop)), "--stop-after", str(stop),
                    "--micro-batch", str(args.micro_batch), "--global-batch", str(args.global_batch),
+                   "--stage-adam-mib", str(args.stage_adam_mib),
                    "--weight-cache-mib", str(args.weight_cache_mib if mode != "reference" else 0)]
             cmd.extend(["--grad-sync", (args.fast_grad_sync or args.grad_sync) if mode in ("fast", "triton", "graph") else args.grad_sync])
+            if args.trace_memory:
+                cmd.append("--trace-memory")
             if args.projection_checkpoint_layers is not None and mode in ("e915879", "9a04f7c", "50cdb3c", "fast", "triton", "graph"):
                 cmd.extend(["--projection-checkpoint-layers", str(args.projection_checkpoint_layers)])
             if mode not in ("50cdb3c", "fast", "triton", "graph"):

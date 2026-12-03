@@ -114,7 +114,7 @@ def chunk_operator(fn, tensor):
 def levels(code):
     mag = code.abs().float()
     value = torch.where(mag <= 4, mag * .5, torch.where(mag == 5, 3., torch.where(mag == 6, 4., 6.)))
-    return value * code.sign()
+    return value * code.int().sign()
 
 
 def codes(x):

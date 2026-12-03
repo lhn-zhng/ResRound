@@ -74,6 +74,11 @@ class Quantized:
 
 
 def _absolute_max(x):
+    if (ascend.qdq_mode(x) == "triton" and 2**16 <= x.numel() < 2**31 and x.ndim == 2
+            and x.dtype in (torch.bfloat16, torch.float32) and (x.is_contiguous() or x.T.is_contiguous())
+            and not (torch.is_grad_enabled() and x.requires_grad)):
+        from ascend910b.fused_qdq import absmax
+        return absmax(x)
     from .acceleration import enabled
     if (x.is_cuda and x.numel() >= 16384 and x.dtype in (torch.bfloat16, torch.float32)
             and not (torch.is_grad_enabled() and x.requires_grad)
@@ -525,6 +530,12 @@ def _cached_tile_weight(weight, master, cache):
 
 
 def _te_rotated_operand(x, matrix, stochastic):
+    if (ascend.qdq_mode(x) == "triton" and os.environ.get("ASCEND_TE_RHT", "mm") == "butterfly"
+            and 2**24 < x.numel() < 2**31 and x.dtype == torch.bfloat16 and x.T.is_contiguous()
+            and x.size(1) % 16 == 0):
+        from ascend910b.fused_qdq import absmax, rotate_transpose
+        rotated = rotate_transpose(x, matrix)
+        return quantize(rotated, stochastic=stochastic, metadata=False, amax=absmax(rotated), reuse_bf16=True).value
     rotated = _apply_rotation(x, matrix, torch.bfloat16)
     # The rotation result is private to dW. Each quantization slab can overwrite
     # its input after computing codes, preserving the original global scale and RNG.
@@ -532,11 +543,8 @@ def _te_rotated_operand(x, matrix, stochastic):
     return quantize(rotated, stochastic=stochastic, metadata=False, reuse_bf16=reuse).value
 
 
-def te_backward(g, x, w, *, weight_t=None):
-    """TE default: two-dimensional weights, rowwise SR dY, RHT16 on wgrad."""
-    g = g.reshape(-1, g.shape[-1]).bfloat16()
-    x = x.reshape(-1, x.shape[-1]).bfloat16()
-    gq = quantize(g, stochastic=True, metadata=False).value
+def _te_dgrad(gq, w, weight_t):
+    # Keep the temporary master and decoded weight out of the wgrad lifetime.
     if weight_t is None:
         if ascend.accelerated(w):
             # Max and deterministic element rounding in square tiles commute with transpose.
@@ -553,7 +561,16 @@ def te_backward(g, x, w, *, weight_t=None):
             weight_t = projection.T
         else:
             weight_t = quantize(w.bfloat16().T, tile=16, metadata=False).value
-    dx = gq @ weight_t.T
+    return gq @ weight_t.T
+
+
+def te_backward(g, x, w, *, weight_t=None):
+    """TE default: two-dimensional weights, rowwise SR dY, RHT16 on wgrad."""
+    g = g.reshape(-1, g.shape[-1]).bfloat16()
+    x = x.reshape(-1, x.shape[-1]).bfloat16()
+    gq = quantize(g, stochastic=True, metadata=False).value
+    dx = _te_dgrad(gq, w, weight_t)
+    del gq, weight_t
     from .acceleration import enabled
     if enabled(g) or ascend.accelerated(g):
         matrix = _te_rotation(g.device)
