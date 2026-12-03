@@ -149,3 +149,48 @@ NPUS_PER_NODE=8 python3 -m ascend910b.bench --model 7b --recipes shared_residual
 单测 FC1 主机缓存可在第一条命令中添加 `--host-fc1-cache-mib 2666`，使用新输出目录。冻结的 TetraJet 另加 `--recipes tetrajet_v2 --tetra-phase frozen`。四节点 32 卡若要维持每卡累计 4 个微批，改用 global batch 128，并按前文在各节点设置节点号和 rendezvous 地址。比较 summary.json 中的 `seconds`、`backward_seconds`、`tokens_s` 和 `peak_gib`。同批运行两种模式还会给出 `speedup_vs_e915879`。
 
 若内网已有上一版镜像，可只传 `resround-910b-update.tar`。在原架构交付目录解包，按该架构的 SHA256SUMS 验证，再将新的代码包解到训练使用的位置。
+
+## 7B 反向和重计算，与 9a04f7c 对照
+
+**先测整步。** 在相同的卡、数据、批量和梯度同步方式下比较八种方法。以下命令以单节点 8 卡、每卡每步 4 个微批为例。在容器的代码根目录运行。正式数据测速可加 `--data /work/data` 指向已分词的数据目录。四节点沿用前文的 rendezvous 环境，在每个节点执行同一条 bench 命令并将全局批量改为 128。
+
+```bash
+python3 -m ascend910b.check --device npu
+NPUS_PER_NODE=8 python3 -m ascend910b.bench --model 7b --global-batch 32 \
+  --micro-batch 1 --modes 9a04f7c fast --grad-sync overlap --phase-timing \
+  --warmup 3 --measure 8 --out /work/runs/7b-backward-ab
+```
+
+`9a04f7c` 在同一代码和环境里运行上一版路径。先看各方法预热后整步中位数 `seconds`、`speedup_vs_9a04f7c` 和 `peak_gib`，再看包含重计算的 `backward_seconds`。步时包含通信、裁剪和优化器更新。TetraJet 初始阶段和冻结混合通道应分别计时，冻结阶段另开目录并加 `--recipes tetrajet_v2 --tetra-phase frozen`。本地没有 910B 实机整步数据。
+
+**减少重放的投影。** 八种方法均可用 `--split-checkpoint-layers N` 在 N 层保留注意力后的 BF16 残差，把注意力和 MLP 分开重算。7B 每卡微批 1、序列长 2048 时，每选一层多保留 16 MiB 激活。新作业在此配置且加速开启时默认最多 4 层，约 64 MiB/rank；从旧断点恢复沿用原布局。默认另有 1 层逐投影检查点，另外 31 层均可拆分。要测更大的计算收益，沿用前一条命令的批量和同步方式，在新目录单跑 `--modes fast --split-checkpoint-layers 31`，额外保留 496 MiB/rank。显存不足可逐步减少层数。启用拆分的层仍然重算注意力内核及反向所需的线性层操作数。
+
+**复用 QKV。** `--host-qkv-cache-mib 1488` 在默认 7B 布局下可覆盖剩余 31 层，每层 48 MiB/rank。单节点 8 卡的 QKV 锁页内存预算合计 11.625 GiB；每个微批每卡须写出和读回各 1488 MiB。默认预算为零。可在选定拆分层数后单独加这个选项，并与同层数结果比较。原有 FC1 缓存另用 `--host-fc1-cache-mib 2666`；两者同时启用时每节点预算合计约 32.45 GiB。每个微批在自己的反向消费并释放缓存。
+
+以下是本机两层 smoke 模型、两个微批的 `aten.mm/addmm` 总调用数，含前向与反向。两组均保留一层逐投影检查点，只改变另一层；最后一列同时复用该层 QKV 和 FC1。TetraJet 使用冻结通道。各矩阵形状和耗时不同。
+
+| 方法 | 9a04f7c | 仅拆分 | 拆分，加 QKV 和 FC1 缓存 |
+| --- | ---: | ---: | ---: |
+| BF16 | 60 | 58 | 54 |
+| 基础 NVFP4 | 92 | 90 | 86 |
+| SAR | 114 | 110 | 102 |
+| Quartet-II | 124 | 122 | 118 |
+| TetraJet-v2 | 68 | 66 | 62 |
+| 强无残差 | 146 | 142 | 134 |
+| 全宽残差 | 168 | 162 | 150 |
+| 两权重共享残差 | 146 | 142 | 134 |
+
+**直接优化反向。** 两权重共享残差、强无残差、全宽残差和 Quartet-II 的 EDEN 解码直接消费首遍量化生成的 int8 分块，并根据原随机阈值直接生成舍入后的 E4M3 尺度。仅统计 7B 的 128 张投影权重，每卡每微批省去 6.03 GiB 编码的一次整张复制。CPU 单线程对转置的 4096×4096 BF16 权重做旋转加 EDEN，两版本交替测 5 轮，预热另计，中位数为 0.344 和 0.333 秒。NVFP4 和 SAR 的权重梯度对超过 2²⁴ 元素的大操作数复用旋转工作区，例如 2048×22016 的 FC1 梯度少申请一份 86 MiB BF16 张量。本机该尺寸的旋转加随机量化中位数为 1.082 和 1.072 秒。两处均已核对输出。上述计时仅涵盖对应算子。
+
+**单测多卡同步。** 新增的 `--grad-sync owner` 在最后一个微批反向时，将每个参数的累积梯度归约给实际负责更新它的 ZeRO rank。各 rank 交换每个参数的范数，按原有参数顺序计算全模型裁剪系数，仅扫描和缩放本地分片。先用两卡验证目标 HCCL 环境，再在相同拆分层数、缓存和批量下对比。以下两次 bench 分别使用新目录，直接比较 `seconds`。
+
+```bash
+torchrun --standalone --nproc-per-node 2 -m ascend910b.check_owner --device npu
+for sync in overlap owner; do
+  NPUS_PER_NODE=8 python3 -m ascend910b.bench --model 7b --global-batch 32 \
+    --micro-batch 1 --modes fast --fast-grad-sync "$sync" --phase-timing \
+    --warmup 3 --measure 8 --out "/work/runs/7b-sync-$sync"
+done
+```
+
+在本机 PyTorch 2.7.1，两种重算配置的小模型对照覆盖了八种方法。每种各更新两步、每步累积两个微批，逐微批 loss、更新后的权重和 CPU RNG 一致。双进程 Gloo 上的 owner 与 overlap 对照也覆盖八种方法，各 rank 使用不同输入，两步后的权重、loss 和本地 AdamW 状态逐项一致。共享残差还用正式训练入口进行了两步保存、恢复至第三步的检查，最终权重、两个 rank 的优化器与 RNG 状态均与连续训练一致。

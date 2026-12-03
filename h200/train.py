@@ -33,8 +33,8 @@ def arguments():
     p.add_argument("--stop-after", type=int, help="checkpoint at this step without changing the LR schedule")
     p.add_argument("--micro-batch", type=int, default=1)
     p.add_argument("--global-batch", type=int)
-    p.add_argument("--grad-sync", choices=["ddp", "inplace", "overlap"], default="ddp",
-                   help="inplace reduces after accumulation; overlap reduces during the final backward")
+    p.add_argument("--grad-sync", choices=["ddp", "inplace", "overlap", "owner"], default="ddp",
+                   help="owner reduces final gradients to the corresponding optimizer shard during backward")
     p.add_argument("--deterministic", action="store_true",
                    help="use deterministic PyTorch algorithms for paired numerical checks")
     p.add_argument("--weight-cache-mib", type=int, default=0,
@@ -43,6 +43,8 @@ def arguments():
                    help="per-rank pinned host memory for shared-residual pair choices beyond the device cache")
     p.add_argument("--host-fc1-cache-mib", type=int, default=0,
                    help="per-rank pinned host memory for reusing BF16 FC1 outputs during Ascend replay")
+    p.add_argument("--host-qkv-cache-mib", type=int, default=0,
+                   help="per-rank pinned host memory for reusing BF16 QKV outputs during Ascend replay")
     p.add_argument("--replay-output-cache-mib", type=int, default=0,
                    help="per-rank budget for retaining FC1 outputs instead of replaying projection GEMMs")
     p.add_argument("--replay-qkv-cache-mib", type=int, default=0,
@@ -60,6 +62,8 @@ def arguments():
     memory = p.add_mutually_exclusive_group()
     p.add_argument("--projection-checkpoint-layers", type=int,
                    help="retain attention/MLP activations and checkpoint individual linears in N blocks")
+    p.add_argument("--split-checkpoint-layers", type=int,
+                   help="checkpoint attention and MLP separately in N additional blocks")
     memory.add_argument("--no-recompute", action="store_true")
     memory.add_argument("--recompute-layers", type=int,
                         help="checkpoint the first N transformer blocks (default: all)")
@@ -102,10 +106,45 @@ def average_gradients_inplace(model, world):
         dist.all_reduce(p.grad)
 
 
+class GradientOwners:
+    """Map replicated parameters to the actual ZeRO optimizer partition."""
+
+    def __init__(self, model, local_optimizer):
+        params = [p for p in model.parameters() if p.requires_grad]
+        owned = {p for group in local_optimizer.param_groups for p in group["params"]}
+        self.rank = dist.get_rank()
+        self.device = params[0].device
+        membership = torch.tensor([p in owned for p in params], dtype=torch.int32, device=self.device)
+        table = torch.stack((membership, membership * self.rank))
+        dist.all_reduce(table)
+        counts, owners = table.tolist()
+        if any(n != 1 for n in counts):
+            raise RuntimeError("Every trainable parameter needs exactly one optimizer owner")
+        self.owner = dict(zip(params, owners))
+        indices = [i for i, p in enumerate(params) if p in owned]
+        self.indices = torch.tensor(indices, dtype=torch.long, device=self.device)
+        self.local = [params[i] for i in indices]
+
+    @torch.no_grad()
+    def clip(self):
+        # Preserve clip_grad_norm_'s parameter order and FP32 two-stage L2 norm.
+        norms = torch.zeros(len(self.owner), device=self.device, dtype=torch.float32)
+        grads = [p.grad for p in self.local]
+        if grads:
+            norms.index_copy_(0, self.indices, torch.stack(torch._foreach_norm(grads, 2)))
+        dist.all_reduce(norms)
+        total = torch.linalg.vector_norm(norms)
+        if not torch.isfinite(total).item():
+            raise RuntimeError("Nonfinite global gradient norm")
+        if grads:
+            torch._foreach_mul_(grads, (1. / (total + 1e-6)).clamp(max=1.))
+
+
 class OverlapGradients:
     """Reduce completed gradients during the last backward, in a fixed rank order."""
 
-    def __init__(self, model, world):
+    def __init__(self, model, world, owners=None):
+        self.owners = owners
         self.world = world
         self.params = list(reversed([p for p in model.parameters() if p.requires_grad]))
         self.active = False
@@ -129,7 +168,11 @@ class OverlapGradients:
             stream = self.ready.pop(p)
             with runtime.stream(stream) if stream is not None else contextlib.nullcontext():
                 p.grad.div_(self.world)
-                self.works.append(dist.all_reduce(p.grad, async_op=True))
+                if self.owners is None:
+                    work = dist.all_reduce(p.grad, async_op=True)
+                else:
+                    work = dist.reduce(p.grad, dst=self.owners.owner[p], async_op=True)
+                self.works.append(work)
             self.next_index += 1
 
     @contextlib.contextmanager
@@ -141,6 +184,10 @@ class OverlapGradients:
                 raise RuntimeError("overlap requires all trainable parameters in the final backward")
             for work in self.works:
                 work.wait()
+            if self.owners is not None:
+                for p in self.params:
+                    if self.owners.owner[p] != self.owners.rank:
+                        p.grad = None
         finally:
             self.active = False
             self.ready.clear()
@@ -191,15 +238,16 @@ def run():
         raise ValueError("--benchmark-frozen-tetra requires a TetraJet benchmark")
     if args.benchmark_only and args.resume:
         raise ValueError("Use a fresh output directory for a benchmark")
-    if min(args.replay_output_cache_mib, args.replay_qkv_cache_mib, args.host_fc1_cache_mib, args.host_pair_cache_mib) < 0:
+    if min(args.replay_output_cache_mib, args.replay_qkv_cache_mib, args.host_fc1_cache_mib,
+           args.host_qkv_cache_mib, args.host_pair_cache_mib) < 0:
         raise ValueError("Checkpoint output cache budgets must be nonnegative")
     if args.host_pair_cache_mib and (args.device != "npu" or args.model != "7b" or args.recipe != "shared_residual"
                                      or not args.weight_cache_mib or os.environ.get("ASCEND_STEP_OPT", "1") != "1"
                                      or os.environ.get("ASCEND_REPLAY_OPT", "1") != "1"
                                      or os.environ.get("ASCEND_ACCEL", "1") != "1"):
         raise ValueError("--host-pair-cache-mib requires accelerated 7B shared residual and a weight cache")
-    if args.host_fc1_cache_mib and (args.device != "npu" or os.environ.get("ASCEND_ACCEL", "1") != "1"):
-        raise ValueError("--host-fc1-cache-mib requires accelerated NPU training")
+    if (args.host_fc1_cache_mib or args.host_qkv_cache_mib) and (args.device != "npu" or os.environ.get("ASCEND_ACCEL", "1") != "1"):
+        raise ValueError("Host activation caches require accelerated NPU training")
     if args.weight_cache_mib < 0:
         raise ValueError("--weight-cache-mib must be nonnegative")
     if args.deterministic:
@@ -214,9 +262,9 @@ def run():
         from ascend910b import RECIPES as npu_recipes
         if args.recipe not in npu_recipes:
             raise ValueError(f"910B recipes: {', '.join(npu_recipes)}")
-        if any(os.environ.get(key, default) not in ("0", "1")
-               for key, default in (("ASCEND_ACCEL", "1"), ("ASCEND_GRAPH", "0"), ("ASCEND_REPLAY_OPT", "1"), ("ASCEND_STEP_OPT", "1"))):
-            raise ValueError("ASCEND_ACCEL, ASCEND_GRAPH, ASCEND_REPLAY_OPT and ASCEND_STEP_OPT accept 0 or 1")
+        for key in ("ASCEND_ACCEL", "ASCEND_GRAPH", "ASCEND_REPLAY_OPT", "ASCEND_STEP_OPT", "ASCEND_BACKWARD_OPT"):
+            if key in os.environ and os.environ[key] not in ("0", "1"):
+                raise ValueError(f"{key} accepts 0 or 1")
     device = torch.device(args.device, local) if args.device != "cpu" else torch.device("cpu")
     if device.type == "cuda":
         torch.cuda.set_device(device)
@@ -306,6 +354,20 @@ def run():
         raise ValueError("--projection-checkpoint-layers exceeds the fully checkpointed layers")
     if projection_layers:
         signature["projection_checkpoint_layers"] = projection_layers
+    split_layers = args.split_checkpoint_layers
+    if split_layers is None:
+        if restored:
+            split_layers = info["signature"].get("split_checkpoint_layers", 0)
+        elif (device.type == "npu" and args.model == "7b" and args.micro_batch == 1
+              and os.environ.get("ASCEND_STEP_OPT", "1") == "1" and os.environ.get("ASCEND_REPLAY_OPT", "1") == "1"
+              and os.environ.get("ASCEND_ACCEL", "1") == "1" and os.environ.get("ASCEND_BACKWARD_OPT", "1") == "1"):
+            split_layers = min(4, eligible - projection_layers)
+        else:
+            split_layers = 0
+    if not 0 <= split_layers <= eligible - projection_layers:
+        raise ValueError("--split-checkpoint-layers exceeds the remaining fully checkpointed layers")
+    if split_layers:
+        signature["split_checkpoint_layers"] = split_layers
     torch.manual_seed(seed)
     # Build on the assigned GPU so eight workers do not materialize eight
     # full FP32 models in node RAM during initialization.
@@ -315,7 +377,8 @@ def run():
                             recompute_attention_layers=args.recompute_attention_layers,
                             replay_output_cache_mib=args.replay_output_cache_mib,
                             replay_qkv_cache_mib=args.replay_qkv_cache_mib,
-                            projection_checkpoint_layers=projection_layers, host_fc1_cache_mib=args.host_fc1_cache_mib)
+                            projection_checkpoint_layers=projection_layers, split_checkpoint_layers=split_layers,
+                            host_fc1_cache_mib=args.host_fc1_cache_mib, host_qkv_cache_mib=args.host_qkv_cache_mib)
     if args.init_hf and not args.resume:
         if args.model != "7b":
             raise ValueError("--init-hf is for the matching Llama-2 7B architecture")
@@ -341,7 +404,6 @@ def run():
     use_ddp = world > 1 and args.grad_sync == "ddp"
     if world > 1 and not use_ddp:
         broadcast_model(net)
-    overlap = OverlapGradients(net, world) if world > 1 and args.grad_sync == "overlap" else None
     wrapped = DDP(net, device_ids=[local] if device.type in ("cuda", "npu") else None,
                   gradient_as_bucket_view=True, broadcast_buffers=False) if use_ddp else net
     groups = [{"params": [p for p in net.parameters() if p.ndim > 1], "weight_decay": .1},
@@ -360,6 +422,8 @@ def run():
                                             parameters_as_bucket_view=shard_views, **options)
     else:
         optimizer = optimizer_class(groups, **options)
+    owners = GradientOwners(net, optimizer.optim) if world > 1 and args.grad_sync == "owner" else None
+    overlap = OverlapGradients(net, world, owners) if world > 1 and args.grad_sync in ("overlap", "owner") else None
     if restored:
         state = torch.load(restored / f"rank-{rank:04d}.pt", map_location="cpu", weights_only=True)
         (optimizer.optim if world > 1 else optimizer).load_state_dict(state["optimizer"])
@@ -382,7 +446,8 @@ def run():
     if device.type == "npu":
         platform_info.update(torch_npu=str(torch_npu.__version__), npu_model=torch.npu.get_device_name(local),
                              ascend_replay_opt=os.environ.get("ASCEND_REPLAY_OPT", "1"),
-                             ascend_step_opt=os.environ.get("ASCEND_STEP_OPT", "1"))
+                             ascend_step_opt=os.environ.get("ASCEND_STEP_OPT", "1"),
+                             ascend_backward_opt=os.environ.get("ASCEND_BACKWARD_OPT", "1"))
         kernel_mode = "npu_bf16" if args.recipe == "bf16" else "npu_software_qdq"
     pair_bytes = 0
     from ascend910b.ops import step_optimized
@@ -393,7 +458,8 @@ def run():
     record(dict(event="start", backend="bf16_matmul_qdq", quantization_kernels=kernel_mode,
                 rank_count=world, device=str(device), weight_cache_mib=args.weight_cache_mib,
                 replay_output_cache_mib=args.replay_output_cache_mib, host_fc1_cache_mib=args.host_fc1_cache_mib,
-                pair_cache_device_bytes=pair_bytes, host_pair_cache_mib=args.host_pair_cache_mib,
+                host_qkv_cache_mib=args.host_qkv_cache_mib, pair_cache_device_bytes=pair_bytes,
+                host_pair_cache_mib=args.host_pair_cache_mib,
                 replay_qkv_cache_mib=args.replay_qkv_cache_mib,
                 torch=str(torch.__version__), parameters=sum(p.numel() for p in net.parameters()),
                 start=start, **platform_info, **signature))
@@ -438,7 +504,10 @@ def run():
                 loss_sum += loss.detach() / accum
         if world > 1 and args.grad_sync == "inplace":
             average_gradients_inplace(net, world)
-        torch.nn.utils.clip_grad_norm_(net.parameters(), 1., error_if_nonfinite=True)
+        if owners is None:
+            torch.nn.utils.clip_grad_norm_(net.parameters(), 1., error_if_nonfinite=True)
+        else:
+            owners.clip()
         optimizer.step()
         if args.recipe in {"tetrajet_v2", "awr", "sar_awr"}:
             from .recipes.baselines import after_optimizer_step

@@ -107,7 +107,7 @@ class Block(nn.Module):
 class LanguageModel(nn.Module):
     def __init__(self, cfg, recipe, recompute=True, *, recompute_layers=None,
                  recompute_attention_layers=None, replay_output_cache_mib=0, replay_qkv_cache_mib=0,
-                 projection_checkpoint_layers=0, host_fc1_cache_mib=0):
+                 projection_checkpoint_layers=0, split_checkpoint_layers=0, host_fc1_cache_mib=0, host_qkv_cache_mib=0):
         super().__init__()
         if recompute_layers is not None and (not recompute or not 0 <= recompute_layers <= cfg.layers):
             raise ValueError(f"recompute_layers must be between 0 and {cfg.layers} with recompute enabled")
@@ -120,7 +120,11 @@ class LanguageModel(nn.Module):
         if not 0 <= projection_checkpoint_layers <= self.recompute_attention_layers:
             raise ValueError("projection checkpoint layers must fit within fully checkpointed layers")
         self.projection_checkpoint_layers = projection_checkpoint_layers
-        if min(replay_output_cache_mib, replay_qkv_cache_mib, host_fc1_cache_mib) < 0:
+        if not 0 <= split_checkpoint_layers <= self.recompute_attention_layers - projection_checkpoint_layers:
+            raise ValueError("split checkpoints must fit in the remaining fully checkpointed layers")
+        self.split_checkpoint_layers = split_checkpoint_layers
+        self.host_qkv_cache_mib = host_qkv_cache_mib
+        if min(replay_output_cache_mib, replay_qkv_cache_mib, host_fc1_cache_mib, host_qkv_cache_mib) < 0:
             raise ValueError("Checkpoint output cache budgets must be nonnegative")
         self.host_fc1_cache_mib = host_fc1_cache_mib
         self.replay_output_cache_mib = replay_output_cache_mib
@@ -168,13 +172,14 @@ class LanguageModel(nn.Module):
         # The last eligible blocks replay first and release retained outputs
         # before earlier blocks run backward.
         retained_outputs = {}
+        projection_start = self.recompute_attention_layers - self.projection_checkpoint_layers
         if self.training and (x.is_cuda or ascend.accelerated(x)):
             fc1_width = self.cfg.ff if self.cfg.gpt2 else 2 * self.cfg.ff
             tokens = x.shape[0] * x.shape[1]
-            projection_start = self.recompute_attention_layers - self.projection_checkpoint_layers
             for role, mib, width, limit, host in (
                 ("fc1", self.replay_output_cache_mib, fc1_width, self.recompute_layers, False),
                 ("qkv", self.replay_qkv_cache_mib, 3 * self.cfg.width, self.recompute_attention_layers, False),
+                ("qkv", self.host_qkv_cache_mib, 3 * self.cfg.width, self.recompute_attention_layers, True),
                 ("fc1", self.host_fc1_cache_mib, fc1_width, self.recompute_layers, True),
             ):
                 if not mib or not limit:
@@ -194,9 +199,17 @@ class LanguageModel(nn.Module):
                 context = partial(replay_context, output_budgets=retained_outputs[index])
             if not self.training or index >= self.recompute_layers:
                 x = block(x, rotary)
-            elif self.recompute_attention_layers - self.projection_checkpoint_layers <= index < self.recompute_attention_layers:
+            elif projection_start <= index < self.recompute_attention_layers:
                 # Keep attention and activation autograd state. Rebuild only the four linear operands.
                 x = block(x, rotary, recompute_context)
+            elif projection_start - self.split_checkpoint_layers <= index < projection_start:
+                # The saved post-attention residual supplies the MLP replay directly.
+                slots = retained_outputs.get(index, {})
+                attention = partial(replay_context, terminal_role="proj",
+                                    output_budgets={k: v for k, v in slots.items() if k == "qkv"})
+                mlp = partial(replay_context, output_budgets={k: v for k, v in slots.items() if k == "fc1"})
+                x = checkpoint(block.attention, x, rotary, use_reentrant=False, context_fn=attention)
+                x = checkpoint(block.mlp, x, use_reentrant=False, context_fn=mlp)
             elif index < self.recompute_attention_layers:
                 x = checkpoint(block, x, rotary, use_reentrant=False,
                                context_fn=context)

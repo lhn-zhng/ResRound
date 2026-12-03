@@ -8,6 +8,7 @@ The MS-EDEN and swizzle/Philox behavior follows Quartet-II, copyright 2026
 IST Austria (Erik Schultheis), Apache-2.0. This module is a PyTorch numerical
 port; see QUARTET-LICENSE.txt and tests/fixtures/README.md for attribution.
 """
+from collections import deque
 from dataclasses import dataclass
 from functools import lru_cache
 from statistics import NormalDist
@@ -83,7 +84,7 @@ def _absolute_max(x):
 
 
 def quantize(x, *, tile=1, radius=0, protect_zero=False, global_scale=None,
-             stochastic=False, four_six=False, amax=None, metadata=True, decode=True):
+             stochastic=False, four_six=False, amax=None, metadata=True, decode=True, reuse_bf16=False):
     """Row-16 (or weight tile 16x16) NVFP4 with optional scale search."""
     if x.ndim != 2 or tile not in (1, 16) or (radius and tile != 1):
         raise ValueError("Expected a matrix with 1x16 or 16x16 scale blocks")
@@ -121,7 +122,12 @@ def quantize(x, *, tile=1, radius=0, protect_zero=False, global_scale=None,
         return Quantized(value, codes, scales, global_scale)
     safe_global = global_scale.clamp_min(1e-35)
     width = math.ceil(cols / 16) * 16
-    data = torch.empty_like(x, dtype=torch.bfloat16) if decode else None
+    if reuse_bf16:
+        if x.dtype != torch.bfloat16 or not x.is_contiguous() or x.requires_grad or metadata or not decode:
+            raise ValueError("In-place decode requires a disposable contiguous BF16 operand")
+        data = x
+    else:
+        data = torch.empty_like(x, dtype=torch.bfloat16) if decode else None
     code_store = torch.empty_like(x, dtype=torch.int8) if metadata else None
     scale_store = x.new_empty((rows, width // 16, 1), dtype=torch.float32) if metadata else None
     # Bound FP32 search temporaries for 7B projections. Keep one candidate live.
@@ -376,20 +382,24 @@ def _eden(x, seed):
 
 
 def _finish_eden(codes, scales, seed, step, compact=False):
-    rows, width = codes.shape
-    device = codes.device
+    rows, groups, _ = scales.shape
+    width = groups * 16
+    device = scales.device
+    chunked = isinstance(codes, deque)
+    direct_scale = ascend.backward_optimized(scales)
     tensor_scale = scales.amax().float()/256
-    groups = width // 16
-    noise = (ascend.eden_thresholds(seed, groups, device) if groups >= 128 and ascend.accelerated(codes)
+    noise = (ascend.eden_thresholds(seed, groups, device) if groups >= 128 and ascend.accelerated(scales)
              else _scale_thresholds(seed, groups, device))
     rowsel = (torch.arange(rows,device=device)//32%2)
-    out = torch.empty_like(codes,dtype=torch.bfloat16)
+    out = (scales.new_empty((rows, width), dtype=torch.bfloat16) if chunked
+           else torch.empty_like(codes, dtype=torch.bfloat16))
     for start in range(0,rows,step):
         block = slice(start,start+step)
         if device.type == "npu" or compact:
-            out[block] = ascend.chunk_operator(ascend.eden_decode, codes)(
-                codes[block].reshape(-1, width//16, 16), scales[block], tensor_scale,
-                noise[rowsel[block]].unsqueeze(-1), compact).reshape(-1, width)
+            coded = codes.popleft() if chunked else codes[block].reshape(-1, groups, 16)
+            out[block] = ascend.chunk_operator(ascend.eden_decode, scales)(
+                coded, scales[block], tensor_scale,
+                noise[rowsel[block]].unsqueeze(-1), compact, direct_scale).reshape(-1, width)
             continue
         target = scales[block]/tensor_scale.clamp_min(1e-35)
         bits = target.view(torch.int32)
@@ -407,7 +417,10 @@ def _rotated_eden(x, matrix, seed):
         size = matrix.size(0)
         rows, cols = x.shape
         width = math.ceil(cols / size) * size
-        codes = x.new_empty((rows, width), dtype=torch.int8)
+        # The estimator already produced contiguous int8 groups. Keep those slabs
+        # for decoding instead of copying an entire rotated operand a second time.
+        keep_slabs = ascend.backward_optimized(x)
+        codes = deque() if keep_slabs else x.new_empty((rows, width), dtype=torch.int8)
         compact = ascend.step_optimized(x)
         scales = x.new_empty((rows, width // 16, 1), dtype=torch.bfloat16 if compact else torch.float32)
         order = ascend.hadamard_order(size, x.device)
@@ -424,7 +437,10 @@ def _rotated_eden(x, matrix, seed):
                 rotated = _apply_rotation(values, matrix)
                 c, scales[block] = ascend.eden_estimate(rotated.reshape(values.size(0), -1, 16), compact)
                 del rotated
-            codes[block] = c.flatten(1)
+            if keep_slabs:
+                codes.append(c)
+            else:
+                codes[block] = c.flatten(1)
         return _finish_eden(codes, scales, seed, step, compact)
     if x.is_cuda:
         from .rotation_cuda import supported, rotate
@@ -485,6 +501,14 @@ def _cached_tile_weight(weight, master, cache):
     return ascend.tiled_weight(master, *saved)[0]
 
 
+def _te_rotated_operand(x, matrix, stochastic):
+    rotated = _apply_rotation(x, matrix, torch.bfloat16)
+    # The rotation result is private to dW. Each quantization slab can overwrite
+    # its input after computing codes, preserving the original global scale and RNG.
+    reuse = x.numel() > 2**24 and rotated.is_contiguous() and ascend.backward_optimized(x)
+    return quantize(rotated, stochastic=stochastic, metadata=False, reuse_bf16=reuse).value
+
+
 def te_backward(g, x, w, *, weight_t=None):
     """TE default: two-dimensional weights, rowwise SR dY, RHT16 on wgrad."""
     g = g.reshape(-1, g.shape[-1]).bfloat16()
@@ -510,8 +534,8 @@ def te_backward(g, x, w, *, weight_t=None):
     from .acceleration import enabled
     if enabled(g) or ascend.accelerated(g):
         matrix = _te_rotation(g.device)
-        gt = quantize(_apply_rotation(g.T, matrix, torch.bfloat16), stochastic=True, metadata=False).value
-        xt = quantize(_apply_rotation(x.T, matrix, torch.bfloat16), metadata=False).value
+        gt = _te_rotated_operand(g.T, matrix, True)
+        xt = _te_rotated_operand(x.T, matrix, False)
     else:
         signs = _te_signs(x.device)
         gt = quantize(_rotate(g.T, signs).bfloat16(), stochastic=True, metadata=False).value

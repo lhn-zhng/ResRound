@@ -113,6 +113,8 @@ class ReplayTests(unittest.TestCase):
                 # Exercise both whole blocks and mixed block/projection boundaries.
                 fast.projection_checkpoint_layers = 1
                 fast.host_fc1_cache_mib = 1
+                fast.host_qkv_cache_mib = 1
+                fast.split_checkpoint_layers = 1
                 with ExitStack() as ctx:
                     for symbol in ("h200.model.ascend.accelerated", "h200.recipes.weight_cache.accelerated",
                                    "h200.recipes.replay_linear.accelerated"):

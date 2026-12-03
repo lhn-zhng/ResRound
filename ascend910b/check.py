@@ -73,6 +73,21 @@ def portable(device):
     torch.testing.assert_close(value.cpu().reshape_as(w), core._eden(w.float(), seed), rtol=0, atol=0)
 
 
+def check_eden_scale(device):
+    levels = torch.arange(121, dtype=torch.uint8).view(torch.float8_e4m3fn).float()
+    mid = (levels[:-1] + levels[1:]) * .5
+    targets = torch.cat((levels, mid, mid.nextafter(torch.zeros_like(mid)),
+                         mid.nextafter(torch.full_like(mid, 256)), torch.linspace(0, 256, 8193))).to(device)
+    scales = targets.view(-1, 1, 1)
+    code = torch.full((len(targets), 1, 16), 7, dtype=torch.int8, device=device)
+    scale = scales.new_tensor(1.)
+    low_bits = scales.contiguous().view(torch.int32) & ((1 << 20) - 1)
+    for noise in (torch.zeros_like(low_bits), low_bits, (low_bits - 1).clamp_min(0)):
+        expected = ops.eden_decode(code, scales, scale, noise, True)
+        actual = ops.eden_decode(code, scales, scale, noise, True, True)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
 def check_projection_paths(device):
     rng = torch.Generator().manual_seed(271)
     for shape in ((37, 67), (64, 128)):
@@ -153,8 +168,10 @@ def check_projection_paths(device):
     basis = core._signed_rotation(signs)
     ref = core._eden(core._apply_rotation(operand, basis), 5327)
     with patch.object(ops, "replay_optimized", return_value=True):
-        result = core._rotated_eden(operand, basis, 5327)
-    torch.testing.assert_close(result, ref, rtol=0, atol=0)
+        for keep_slabs in (False, True):
+            with patch.object(ops, "backward_optimized", return_value=keep_slabs):
+                result = core._rotated_eden(operand, basis, 5327)
+            torch.testing.assert_close(result, ref, rtol=0, atol=0)
     for seed in (1, 2**32 - 1, 2**63 - 1):
         for groups in (127, 128, 688, 1376):
             torch.testing.assert_close(ops.eden_thresholds(seed, groups, device),
@@ -174,6 +191,23 @@ def check_frozen_weights(device):
     torch.testing.assert_close(result, ref, atol=0, rtol=0)
 
 
+def check_wgrad_rotation(device):
+    generator = torch.Generator().manual_seed(223)
+    # Non-contiguous transposed input, padded final group, partial last row slab.
+    x = torch.randn(4097, 4097, generator=generator).bfloat16().to(device).T
+    matrix = core._te_rotation(x.device)
+    for stochastic in (False, True):
+        runs = []
+        for enabled in (False, True):
+            torch.manual_seed(23)
+            if x.device.type == "npu":
+                torch.npu.manual_seed(23)
+            with patch.object(ops, "backward_optimized", return_value=enabled):
+                runs.append((core._te_rotated_operand(x, matrix, stochastic), torch.rand(32, device=x.device)))
+        for old, new in zip(*runs):
+            torch.testing.assert_close(old, new, rtol=0, atol=0)
+
+
 def hardware_replay(device):
     from h200.model import CONFIGS, LanguageModel
     from h200.recipes.weight_cache import weight_cache
@@ -186,6 +220,8 @@ def hardware_replay(device):
         candidate = copy.deepcopy(previous)
         candidate.projection_checkpoint_layers = 1
         candidate.host_fc1_cache_mib = 1
+        candidate.host_qkv_cache_mib = 1
+        candidate.split_checkpoint_layers = 1
         if recipe == "tetrajet_v2":
             for net in (previous, candidate):
                 for module in net.modules():
@@ -256,8 +292,10 @@ if __name__ == "__main__":
         print(torch.__version__, torch_npu.__version__, torch.npu.get_device_name(), flush=True)
         torch.npu.matmul.allow_hf32 = False
     portable(args.device)
+    check_eden_scale(args.device)
     check_projection_paths(args.device)
     check_frozen_weights(args.device)
+    check_wgrad_rotation(args.device)
     if args.device == "npu":
         hardware(args.device)
         hardware_replay(args.device)

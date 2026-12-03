@@ -25,9 +25,11 @@ def main():
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--model", choices=["smoke", "345m", "1p24b", "7b"], default="smoke")
     p.add_argument("--recipes", nargs="+", choices=RECIPES, default=RECIPES)
-    p.add_argument("--modes", nargs="+", choices=["reference", "previous", "e915879", "fast", "graph"], default=["reference", "fast"])
+    p.add_argument("--modes", nargs="+", choices=["reference", "previous", "e915879", "9a04f7c", "fast", "graph"], default=["reference", "fast"])
     p.add_argument("--tetra-phase", choices=("initial", "frozen"), default="initial")
     p.add_argument("--grad-sync", choices=("ddp", "inplace", "overlap"), default="ddp")
+    p.add_argument("--fast-grad-sync", choices=("ddp", "inplace", "overlap", "owner"),
+                   help="override gradient synchronization for fast/graph modes only")
     p.add_argument("--warmup", type=int, default=3)
     p.add_argument("--measure", type=int, default=10)
     p.add_argument("--micro-batch", type=int, default=1)
@@ -36,6 +38,8 @@ def main():
     p.add_argument("--weight-cache-mib", type=int, default=512)
     p.add_argument("--recompute-layers", type=int)
     p.add_argument("--projection-checkpoint-layers", type=int)
+    p.add_argument("--split-checkpoint-layers", type=int)
+    p.add_argument("--host-qkv-cache-mib", type=int, default=0)
     p.add_argument("--host-pair-cache-mib", type=int, default=0)
     p.add_argument("--host-fc1-cache-mib", type=int, default=0)
     p.add_argument("--phase-timing", action="store_true", help="record forward and backward device events")
@@ -50,20 +54,27 @@ def main():
         for mode in args.modes:
             case = out / recipe / mode
             env = dict(os.environ, ASCEND_ACCEL=str(int(mode != "reference")),
-                       ASCEND_GRAPH=str(int(mode == "graph")), ASCEND_REPLAY_OPT=str(int(mode in ("e915879", "fast", "graph"))),
-                       ASCEND_STEP_OPT=str(int(mode in ("fast", "graph"))),
+                       ASCEND_GRAPH=str(int(mode == "graph")), ASCEND_REPLAY_OPT=str(int(mode in ("e915879", "9a04f7c", "fast", "graph"))),
+                       ASCEND_STEP_OPT=str(int(mode in ("9a04f7c", "fast", "graph"))),
+                       ASCEND_BACKWARD_OPT=str(int(mode in ("fast", "graph"))),
                        ASCEND_PHASE_TIMING=str(int(args.phase_timing)), PYTHON=sys.executable)
             n = args.warmup + args.measure
             cmd = ["bash", str(root/"ascend910b/launch.sh"), "--model", args.model, "--recipe", recipe,
                    "--out", str(case), "--benchmark-only", "--steps", str(max(4000, n)), "--stop-after", str(n),
                    "--micro-batch", str(args.micro_batch), "--global-batch", str(args.global_batch),
                    "--weight-cache-mib", str(args.weight_cache_mib if mode != "reference" else 0)]
-            cmd.extend(["--grad-sync", args.grad_sync])
-            if args.projection_checkpoint_layers is not None and mode in ("e915879", "fast", "graph"):
+            cmd.extend(["--grad-sync", (args.fast_grad_sync or args.grad_sync) if mode in ("fast", "graph") else args.grad_sync])
+            if args.projection_checkpoint_layers is not None and mode in ("e915879", "9a04f7c", "fast", "graph"):
                 cmd.extend(["--projection-checkpoint-layers", str(args.projection_checkpoint_layers)])
-            if args.host_pair_cache_mib and recipe == "shared_residual" and mode in ("fast", "graph"):
+            if mode not in ("fast", "graph"):
+                cmd.extend(["--split-checkpoint-layers", "0"])
+            elif args.split_checkpoint_layers is not None:
+                cmd.extend(["--split-checkpoint-layers", str(args.split_checkpoint_layers)])
+            if args.host_qkv_cache_mib and mode in ("fast", "graph"):
+                cmd.extend(["--host-qkv-cache-mib", str(args.host_qkv_cache_mib)])
+            if args.host_pair_cache_mib and recipe == "shared_residual" and mode in ("9a04f7c", "fast", "graph"):
                 cmd.extend(["--host-pair-cache-mib", str(args.host_pair_cache_mib)])
-            if args.host_fc1_cache_mib and mode in ("fast", "graph"):
+            if args.host_fc1_cache_mib and mode in ("9a04f7c", "fast", "graph"):
                 cmd.extend(["--host-fc1-cache-mib", str(args.host_fc1_cache_mib)])
             if args.tetra_phase == "frozen" and recipe == "tetrajet_v2":
                 cmd.append("--benchmark-frozen-tetra")
@@ -74,7 +85,7 @@ def main():
             if rank == 0:
                 group = results.setdefault(recipe, {})
                 group[mode] = summarize(case, args.warmup)
-                for baseline in ("reference", "previous", "e915879"):
+                for baseline in ("reference", "previous", "e915879", "9a04f7c"):
                     if baseline in group:
                         for row in group.values():
                             row["speedup_vs_" + baseline] = group[baseline]["seconds"] / row["seconds"]

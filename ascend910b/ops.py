@@ -17,6 +17,10 @@ def step_optimized(x):
     return replay_optimized(x) and os.environ.get("ASCEND_STEP_OPT", "1") == "1"
 
 
+def backward_optimized(x):
+    return step_optimized(x) and os.environ.get("ASCEND_BACKWARD_OPT", "1") == "1"
+
+
 def e4m3_code(magnitude):
     # Round FP32 to nearest-even, saturating at E4M3FN's last finite code.
     x = magnitude.float().clamp(0, 448).contiguous()
@@ -186,13 +190,19 @@ def eden_estimate(group, compact=False):
     return c.to(torch.int8), scale.float()
 
 
-def eden_decode(code, scales, tensor_scale, noise, compact=False):
+def eden_decode(code, scales, tensor_scale, noise, compact=False, direct_scale=False):
     target = scales.float() / tensor_scale.clamp_min(1e-35)
     bits = target.contiguous().view(torch.int32)
     mask = (1 << 20) - 1
     upper = (bits & mask) > noise
-    rounded = torch.where(upper, bits | mask, bits & ~mask).view(torch.float32)
-    micro = e4m3_value(e4m3_code(torch.where((target >= .015625) & (target <= 448), rounded, target)))
+    if direct_scale:
+        # EDEN divides by max(scale)/256. Every normal target is in E4M3 range.
+        # Rounding the low 20 bits directly gives its decoded FP32 value.
+        normal = ((bits & ~mask) + (upper.int() << 20)).view(torch.float32)
+        micro = torch.where(target < .015625, (target * 512).round() * (1. / 512.), normal)
+    else:
+        rounded = torch.where(upper, bits | mask, bits & ~mask).view(torch.float32)
+        micro = e4m3_value(e4m3_code(torch.where((target >= .015625) & (target <= 448), rounded, target)))
     decoded = code.float() * .5 if compact else levels(code)
     return (decoded * (micro * tensor_scale)).bfloat16()
 
