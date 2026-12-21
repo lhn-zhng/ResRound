@@ -8,6 +8,7 @@ The MS-EDEN and swizzle/Philox behavior follows Quartet-II, copyright 2026
 IST Austria (Erik Schultheis), Apache-2.0. This module is a PyTorch numerical
 port; see QUARTET-LICENSE.txt and tests/fixtures/README.md for attribution.
 """
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from statistics import NormalDist
@@ -81,6 +82,15 @@ def quantize(x, *, tile=1, radius=0, protect_zero=False, global_scale=None,
     if global_scale is None:
         divisor = 6 * (256 if four_six else 448)
         amax = _absolute_max(x) if amax is None else amax.float()
+        if (os.getenv("H200_QWEN_QDQ") == "1" and not metadata and decode and tile == 1
+                and not (radius or four_six or stochastic or protect_zero) and x.is_cuda
+                and x.dtype == torch.bfloat16 and x.is_contiguous() and cols % 16 == 0
+                and x.numel() % 2048 == 0 and 0 < x.numel() < 2**31 and not torch.is_grad_enabled()):
+            from .acceleration import enabled
+            if enabled(x):
+                from .paired_eden import row16
+                values, scale = row16(x, amax)
+                return Quantized(values, None, None, scale)
         # Use a correctly rounded FP32 divide also on CUDA, where division by a
         # Python scalar can lower to multiplication by a rounded reciprocal.
         global_scale = (amax.double() / divisor).float()
@@ -351,6 +361,11 @@ def _rotated_eden(x, matrix, seed):
 
 
 def _qii_product(a, b, signs, seeda, seedb, matrix=None):
+    if matrix is not None and os.environ.get("H200_PAIR_EDEN") == "1":
+        from .paired_eden import pair, supported
+        if supported(a, b):
+            ar, br = pair(a, b, matrix, seeda, seedb)
+            return ar @ br.T
     if matrix is None:
         ar = _eden(_rotate(a, signs), seeda)
         br = _eden(_rotate(b, signs), seedb)
@@ -361,6 +376,31 @@ def _qii_product(a, b, signs, seeda, seedb, matrix=None):
 
 
 _rounding_counter = 0
+_rotation_bank = None
+
+
+def sign_batch(start, count, rank, pin=False):
+    """Prepare the original independent CPU seeds without a transfer per projection."""
+    buf = torch.empty((count, 128), device="cpu", dtype=torch.int64, pin_memory=pin)
+    gen = torch.Generator(device="cpu")
+    for i, row in enumerate(buf):
+        gen.manual_seed(_key(42, 10000, rank, start + i + 1))
+        torch.randint(0, 2, (128,), generator=gen, out=row)
+    return buf.mul_(2).sub_(1)
+
+
+@contextmanager
+def rotations(signs):
+    # Like the existing rounding counter, the bank belongs to one train process.
+    global _rotation_bank
+    if _rotation_bank is not None:
+        raise RuntimeError("Nested rotation batches")
+    basis = _hadamard_transpose(128, signs.device)
+    _rotation_bank = (_rounding_counter + 1, signs, basis * signs.bfloat16()[:, :, None])
+    try:
+        yield
+    finally:
+        _rotation_bank = None
 
 
 def set_rounding_counter(completed_projection_backwards):
@@ -522,10 +562,16 @@ class _Linear(torch.autograd.Function):
             dx,dw = te_backward(g,x,w, weight_t=None if ctx.weight_t is None else ctx.weight_t())
         else:
             seed = _next_quartet_seed()
-            rng = torch.Generator(device='cpu').manual_seed(seed)
-            signs = (torch.randint(0,2,(128,),generator=rng)*2-1).to(x.device, non_blocking=True)
             from .acceleration import enabled
-            matrix = _signed_rotation(signs) if enabled(g) else None
+            if _rotation_bank is None:
+                rng = torch.Generator(device='cpu').manual_seed(seed)
+                signs = (torch.randint(0,2,(128,),generator=rng)*2-1).to(x.device, non_blocking=True)
+                matrix = _signed_rotation(signs) if enabled(g) else None
+            else:
+                start, vectors, matrices = _rotation_bank
+                pos = _rounding_counter - start
+                signs = vectors[pos]
+                matrix = matrices[pos] if enabled(g) else None
             dx = _qii_product(g, w.T, signs, _key(seed,'g'), _key(seed,'w'), matrix)
             dw = _qii_product(g.T, x.T, signs, _key(seed,'gt'), _key(seed,'xt'), matrix)
             if aux:

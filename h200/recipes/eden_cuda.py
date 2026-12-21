@@ -28,7 +28,7 @@ def _decode(code):
 
 
 @triton.jit
-def _estimate_values(x, GROUPS: tl.constexpr):
+def _estimate_values(x, GROUPS: tl.constexpr, HALF_UNITS: tl.constexpr = False):
     initial = tl.max(tl.abs(x), 1) * (((17. / 16) * .93) / 6.)
     base = (initial.to(tl.int32, bitcast=True) & ~((1 << 19) - 1)).to(tl.float32, bitcast=True)
     normalized = tl.div_rn(x, tl.maximum(base[:, None], 1e-35))
@@ -36,9 +36,12 @@ def _estimate_values(x, GROUPS: tl.constexpr):
     code = ((a > .25).to(tl.int32) + (a >= .75) + (a > 1.25) + (a >= 1.75)
             + (a > 2.5) + (a >= 3.5) + (a > 5.))
     code = tl.where(normalized < 0, -code, code)
-    dot = _sum16(normalized * _decode(code), GROUPS)
+    levels = _decode(code)
+    dot = _sum16(normalized * levels, GROUPS)
     energy = _sum16(normalized * normalized, GROUPS)
     correction = tl.where(dot == 0., 1., tl.div_rn(energy, tl.maximum(dot, 1e-35)))
+    if HALF_UNITS:
+        code = (2. * levels).to(tl.int32)
     return code, (base * correction).to(tl.bfloat16)
 
 
@@ -69,8 +72,9 @@ def _noise(Noise, seed, groups_per_row, BLOCK: tl.constexpr):
 
 
 @triton.jit
-def _finish(Codes, Scales, MaxScale, Noise, Out, num_groups, groups_per_row, GROUPS: tl.constexpr):
-    group = tl.program_id(0) * GROUPS + tl.arange(0, GROUPS)
+def _decode_tile(Codes, Scales, MaxScale, Noise, Out, num_groups, groups_per_row, pid,
+                 GROUPS: tl.constexpr, HALF_UNITS: tl.constexpr):
+    group = pid * GROUPS + tl.arange(0, GROUPS)
     index = group[:, None] * 16 + tl.arange(0, 16)[None, :]
     scale = tl.load(Scales + group, mask=group < num_groups, other=0.).to(tl.float32)
     global_scale = tl.load(MaxScale).to(tl.float32) * (1. / 256.)
@@ -84,8 +88,18 @@ def _finish(Codes, Scales, MaxScale, Noise, Out, num_groups, groups_per_row, GRO
                        rounded_bits.to(tl.float32, bitcast=True), target)
     micro = tl.minimum(tl.maximum(rounded, 0.), 448.).to(tl.float8e4nv).to(tl.float32)
     codes = tl.load(Codes + index, mask=group[:, None] < num_groups, other=0).to(tl.int32)
-    tl.store(Out + index, _decode(codes) * (micro * global_scale)[:, None],
+    if HALF_UNITS:
+        value = codes.to(tl.float32) * .5
+    else:
+        value = _decode(codes)
+    tl.store(Out + index, value * (micro * global_scale)[:, None],
              mask=group[:, None] < num_groups)
+
+
+@triton.jit
+def _finish(Codes, Scales, MaxScale, Noise, Out, num_groups, groups_per_row, GROUPS: tl.constexpr):
+    _decode_tile(Codes, Scales, MaxScale, Noise, Out, num_groups, groups_per_row,
+                 tl.program_id(0), GROUPS, False)
 
 
 def scale_noise(seed, groups, device):

@@ -1,154 +1,94 @@
 #!/usr/bin/env bash
-# Qwen3-4B-Base, 40B-token schedule for the ResRound H200 branch.
-# RECIPE=bf16 uses the unchanged local BF16 linear path.
-# RECIPE=quartet_ii uses the branch's software Quartet-II/MS-EDEN simulation,
-# with BF16 GEMM on Hopper. It does not claim native NVFP4 hardware execution.
+# One launcher per node. The training job uses torch.distributed, torch and Triton.
 set -euo pipefail
-
-ROOT=$(cd "$(dirname "$0")/.." && pwd)
-MEGATRON_SRC=${MEGATRON_SRC:-$ROOT}
-DATA_DIR=${DATA_DIR:-/workspace/respair_qwen3_4b_refinedweb_40b_20261217/data}
-DATA_PREFIX=${DATA_PREFIX:-$DATA_DIR/refinedweb}
-DATA_CACHE=${DATA_CACHE:-/workspace/respair_qwen3_4b_refinedweb_40b_20261217/h200_megatron_cache}
-OUT=${OUT:-/workspace/respair_qwen3_4b_refinedweb_40b_20261217/h200_runs/${RECIPE:-bf16}}
-RECIPE=${RECIPE:-bf16}
-if [[ -n "${PYTHON:-}" ]]; then
-  :
-elif [[ -x /opt/conda/envs/transformer_engine/bin/python ]]; then
-  PYTHON=/opt/conda/envs/transformer_engine/bin/python
-else
-  PYTHON=python
-fi
+cd "$(dirname "$0")/.."
+PYTHON=${PYTHON:-python}
 GPUS_PER_NODE=${GPUS_PER_NODE:-8}
 NNODES=${NNODES:-1}
+NODE_RANK=${NODE_RANK:-${SLURM_NODEID:-}}
+if (( NNODES > 1 )); then
+    : "${NODE_RANK:?provide NODE_RANK or SLURM_NODEID on every node}"
+    : "${MASTER_ADDR:?provide MASTER_ADDR on every node}"
+fi
 NODE_RANK=${NODE_RANK:-0}
 MASTER_ADDR=${MASTER_ADDR:-127.0.0.1}
 MASTER_PORT=${MASTER_PORT:-29571}
-MICRO_BATCH=${MICRO_BATCH:-6}
-GLOBAL_BATCH=${GLOBAL_BATCH:-192}
-TRAIN_ITERS=${TRAIN_ITERS:-50863}
-EVAL_INTERVAL=${EVAL_INTERVAL:-1000}
-EVAL_ITERS=${EVAL_ITERS:-20}
-SAVE_INTERVAL=${SAVE_INTERVAL:-500}
-SEED=${SEED:-42}
-WORLD_SIZE=$((NNODES * GPUS_PER_NODE))
-
-if (( GLOBAL_BATCH % (WORLD_SIZE * MICRO_BATCH) != 0 )); then
-  echo "GLOBAL_BATCH must be divisible by NNODES*GPUS_PER_NODE*MICRO_BATCH" >&2
-  exit 2
-fi
-
-case "$RECIPE" in
-  bf16|quartet_ii) ;;
-  *) echo "RECIPE must be bf16 or quartet_ii" >&2; exit 2 ;;
-esac
-[[ -f "$DATA_PREFIX.bin" && -f "$DATA_PREFIX.idx" ]] || {
-  echo "Missing indexed data at $DATA_PREFIX.{bin,idx}" >&2; exit 2;
-}
-[[ -f "$MEGATRON_SRC/pretrain_gpt.py" ]] || {
-  echo "MEGATRON_SRC must contain pretrain_gpt.py: $MEGATRON_SRC" >&2; exit 2;
-}
-
-export PYTHONPATH="$ROOT:$MEGATRON_SRC${PYTHONPATH:+:$PYTHONPATH}"
-export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 TOKENIZERS_PARALLELISM=false
+RECIPE=${RECIPE:-bf16}
+TUNE=${TUNE:-0}
+SYNTHETIC=${SYNTHETIC:-0}
+DRY_RUN=${DRY_RUN:-0}
+RESUME=${RESUME:-0}
+BENCHMARK=${BENCHMARK:-0}
+DATA_ROOT=${DATA_ROOT:-/workspace/respair_qwen3_4b_refinedweb_40b_20261217}
+OUT=${OUT:-$PWD/runs/qwen3-4b-$RECIPE}
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}
 export H200_ACCEL=${H200_ACCEL:-1}
-export CUDA_DEVICE_MAX_CONNECTIONS=${CUDA_DEVICE_MAX_CONNECTIONS:-1}
-mkdir -p "$OUT" "$DATA_CACHE"
-
-args=(
-  --source "$MEGATRON_SRC" --recipe "$RECIPE" --
-  --num-layers 36
-  --hidden-size 2560
-  --ffn-hidden-size 9728
-  --num-attention-heads 32
-  --kv-channels 128
-  --num-query-groups 8
-  --seq-length 4096
-  --max-position-embeddings 32768
-  --position-embedding-type rope
-  --rotary-base 1000000
-  --normalization RMSNorm
-  --norm-epsilon 1e-6
-  --init-method-std 0.02
-  --attention-dropout 0.0
-  --hidden-dropout 0.0
-  --make-vocab-size-divisible-by 1
-  --transformer-impl local
-  --bf16
-  --no-gradient-accumulation-fusion
-  --tensor-model-parallel-size 1
-  --pipeline-model-parallel-size 1
-  --micro-batch-size "$MICRO_BATCH"
-  --global-batch-size "$GLOBAL_BATCH"
-  --seed "$SEED"
-  --train-iters "$TRAIN_ITERS"
-  --lr 3e-4
-  --min-lr 1.5e-5
-  --lr-decay-style cosine
-  --optimizer adam
-  --adam-beta1 0.9
-  --adam-beta2 0.95
-  --adam-eps 1e-8
-  --weight-decay 0.1
-  --clip-grad 1.0
-  --tokenizer-type NullTokenizer
-  --vocab-size 151643
-  --padded-vocab-size 151936
-  --data-cache-path "$DATA_CACHE"
-  --num-workers 1
-  --log-interval 1
-  --eval-interval "$EVAL_INTERVAL"
-  --eval-iters "$EVAL_ITERS"
-  --recompute-granularity full
-  --recompute-method uniform
-  --recompute-num-layers 1
-  --distributed-timeout-minutes 30
-  --swiglu
-  --disable-bias-linear
-  --group-query-attention
-  --no-create-attention-mask-in-dataloader
-  --no-masked-softmax-fusion
-  --no-bias-gelu-fusion
-  --no-bias-dropout-fusion
-  --no-rope-fusion
-  --use-distributed-optimizer
-  --data-path "$DATA_PREFIX"
-  --split 99,1,0
-  --qk-layernorm
-  --lr-decay-iters "$TRAIN_ITERS"
-  --lr-warmup-iters 1000
-  --save "$OUT/checkpoints"
-  --save-interval "$SAVE_INTERVAL"
-  --save-retain-interval 10000
-  --exit-signal-handler
-  --ckpt-format torch_dist
-  --dist-ckpt-optim-fully-reshardable
-  --ckpt-fully-parallel-load
-  --auto-detect-ckpt-format
-)
-
-if [[ "${RESUME:-0}" == 1 ]]; then
-  [[ -d "$OUT/checkpoints" ]] || { echo "No checkpoint directory under $OUT" >&2; exit 2; }
-  args+=(--load "$OUT/checkpoints")
+export PYTHONUNBUFFERED=1
+fail() { echo "$*" >&2; exit 2; }
+(( NNODES > 0 && GPUS_PER_NODE > 0 && NODE_RANK >= 0 && NODE_RANK < NNODES )) || fail "Invalid node configuration"
+world=$((NNODES * GPUS_PER_NODE))
+(( 192 % world == 0 )) || fail "World size must divide 192"
+if (( TUNE )); then
+    (( BENCHMARK )) || BENCHMARK=20
+    [[ $# == 0 ]] || fail "TUNE uses environment options only"
+fi
+(( BENCHMARK == 0 || RESUME == 0 )) || fail "Benchmarks start fresh"
+data=(--data "$DATA_ROOT")
+if (( SYNTHETIC )); then
+    (( BENCHMARK > 0 )) || fail "Use real samples for long runs"
+    data=(--synthetic)
+elif (( ! DRY_RUN )); then
+    [[ -f "$DATA_ROOT/data/ready.json" && -d "$DATA_ROOT/train_cache" && -d "$DATA_ROOT/val_cache" ]] ||
+        fail "Need original data, train_cache and val_cache under DATA_ROOT"
 fi
 
-if [[ "${DRY_RUN:-0}" == 1 ]]; then
-  printf '%q ' "$PYTHON" -m torch.distributed.run
-  if [[ "$NNODES" == 1 ]]; then
-    printf '%q ' --standalone --nproc-per-node "$GPUS_PER_NODE"
-  else
-    printf '%q ' --nnodes "$NNODES" --nproc-per-node "$GPUS_PER_NODE" --node-rank "$NODE_RANK" --master-addr "$MASTER_ADDR" --master-port "$MASTER_PORT"
-  fi
-  printf '%q ' -m h200.megatron_entry "${args[@]}"
-  printf '\n'
-  exit 0
-fi
+run_index=0
+launch() {
+    local recipe=$1 micro=$2 attention=$3 recompute=$4 out=$5
+    shift 5
+    [[ "$recipe" == bf16 || "$recipe" == quartet_ii ]] || fail "Unknown recipe $recipe"
+    [[ "$attention" == sdpa || "$attention" == fa3 ]] || fail "Unknown attention $attention"
+    (( micro > 0 && 192 % (world * micro) == 0 )) || fail "WORLD_SIZE * MICRO_BATCH must divide 192"
+    local cmd=("$PYTHON" -m torch.distributed.run --nnodes="$NNODES" --node-rank="$NODE_RANK"
+        --nproc-per-node="$GPUS_PER_NODE" --master-addr="$MASTER_ADDR" --master-port="$((MASTER_PORT+run_index))"
+        -m h200.qwen --recipe "$recipe" --micro "$micro" --out "$out" --attention "$attention"
+        --recompute "$recompute" "${data[@]}" --stop-after "${STOP_AFTER:-50863}"
+        --save-every "${SAVE_INTERVAL:-500}" --keep-last "${KEEP_LAST:-2}"
+        --benchmark "$BENCHMARK" --warmup "${WARMUP:-5}" "$@")
+    (( RESUME == 0 )) || cmd+=(--resume)
+    run_index=$((run_index+1))
+    echo "world=$world micro=$micro accumulation=$((192/(world*micro))) global=192"
+    printf '%q ' "${cmd[@]}"; printf '\n'
+    if (( ! DRY_RUN )); then "${cmd[@]}"; fi
+}
 
-if [[ "$NNODES" == 1 ]]; then
-  exec "$PYTHON" -m torch.distributed.run --standalone \
-    --nproc-per-node "$GPUS_PER_NODE" -m h200.megatron_entry "${args[@]}"
+if (( ! TUNE )); then
+    launch "$RECIPE" "${MICRO_BATCH:-3}" "${ATTENTION:-sdpa}" "${RECOMPUTE:-0}" "$OUT" "$@"
+    exit
 fi
-exec "$PYTHON" -m torch.distributed.run \
-  --nnodes "$NNODES" --nproc-per-node "$GPUS_PER_NODE" \
-  --node-rank "$NODE_RANK" --master-addr "$MASTER_ADDR" --master-port "$MASTER_PORT" \
-  -m h200.megatron_entry "${args[@]}"
+# All hosts execute the same ordered candidates. A failed trial stops the sweep.
+for recipe in ${TUNE_RECIPES:-bf16 quartet_ii}; do
+    variants=fast
+    [[ "$recipe" == bf16 ]] || variants="${EDEN_VARIANTS:-fast separate}"
+    for attn in ${ATTENTIONS:-sdpa}; do
+        for rc in ${RECOMPUTES:-0}; do
+            for m in ${MICROS:-1 2 3}; do
+                (( m > 0 && 192 % (m*world) == 0 )) || continue
+                for variant in $variants; do
+                    flags=()
+                    case "$variant" in
+                        fast) ;;
+                        separate) flags+=(--separate-eden) ;;
+                        standard) flags+=(--standard-qdq --separate-eden) ;;
+                        *) fail "Unknown variant" ;;
+                    esac
+                    launch "$recipe" "$m" "$attn" "$rc" "$OUT/$recipe-$attn-m$m-r$rc-$variant" ${flags[@]+"${flags[@]}"}
+                done
+            done
+        done
+    done
+done
+(( run_index > 0 )) || fail "No compatible microbatch"
+if (( NODE_RANK == 0 && ! DRY_RUN )); then
+    "$PYTHON" -m h200.qwen_results "$OUT"
+fi
