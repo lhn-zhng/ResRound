@@ -2,6 +2,10 @@
 import argparse
 import hashlib
 import json
+import http.client
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 import shlex
 import subprocess
@@ -111,6 +115,81 @@ def pull(root, source, host, port):
             raise RuntimeError("Transfer failed. Verify the files before training.")
 
 
+RELEASE = "https://github.com/lhn-zhng/ResRound/releases/download/qwen3-4b-refinedweb-40b-v1/"
+
+
+def receive(url, out, size, digest):
+    """Append one checked asset. Never retain bytes from a failed request."""
+    start = out.tell()
+    for attempt in range(6):
+        try:
+            h = hashlib.sha256()
+            with urllib.request.urlopen(url, timeout=150) as response:
+                if response.status != 200 or not response.url.startswith("https://"):
+                    raise ValueError("Unexpected release response")
+                for data in iter(lambda: response.read(4 << 20), b""):
+                    if out.tell() + len(data) > start + size:
+                        raise ValueError("Oversized response")
+                    out.write(data)
+                    h.update(data)
+            if out.tell() != start + size or h.hexdigest() != digest:
+                raise ValueError("Checksum mismatch")
+            out.flush()
+            return
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            out.seek(start)
+            out.truncate()
+            if isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
+                raise RuntimeError(f"Release asset unavailable. Check the published release at {RELEASE}") from exc
+            if attempt == 5:
+                raise
+            time.sleep(2**attempt)
+
+
+def github(root, base=RELEASE):
+    """Fetch public assets sequentially, writing the token stream only once."""
+    for name, (size, digest) in FILES.items():
+        if name == BIN:
+            continue
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            if path.stat().st_size != size:
+                raise ValueError(f"Unexpected file size for {path}")
+            with path.open("rb") as src:
+                check_hash(src, size, digest, path)
+            continue
+        tmp = path.with_name(path.name + ".github.partial")
+        print(f"Downloading {name}", flush=True)
+        with tmp.open("wb") as out:
+            receive(base + path.name, out, size, digest)
+        tmp.rename(path)
+    dest = root / BIN
+    if dest.exists():
+        print("Existing token file left intact. Use --full to check all blocks.")
+        return
+    parts = json.loads((root / "data/ready.json").read_text())["parts"]
+    tmp = dest.with_name(dest.name + ".github.partial")
+    with tmp.open("r+b" if tmp.exists() else "x+b") as out:
+        end = out.seek(0, 2)
+        if end > FILES[BIN][0]:
+            raise ValueError(f"Unexpected partial file size for {tmp}")
+        out.seek(0)
+        for i, part in enumerate(parts):
+            asset = f"refinedweb.bin.part{i:03d}"
+            n = part["tokens"] * 4
+            if out.tell() + n <= end:
+                check_hash(out, n, part["sha256"], asset)
+                continue
+            out.truncate()
+            print(f"[{i+1}/{len(parts)}] {asset}", flush=True)
+            receive(base + asset, out, n, part["sha256"])
+        if out.tell() != FILES[BIN][0]:
+            raise ValueError("Token count mismatch")
+    tmp.rename(dest)
+    print("Reconstructed and verified all token blocks.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
@@ -119,13 +198,16 @@ def main():
     fetch.add_argument("--source", default=SOURCE)
     fetch.add_argument("--host", help="SSH alias or user@hostname")
     fetch.add_argument("--port", type=int)
-    for p in (fetch, sub.add_parser("check", help="Verify without copying")):
+    public = sub.add_parser("github", help="Download published GitHub Release assets without credentials")
+    for p in (fetch, public, sub.add_parser("check", help="Verify without copying")):
         p.add_argument("root", type=Path, help="Destination DATA_ROOT")
         p.add_argument("--full", action="store_true", help="Also read and hash all 256 token blocks")
     args = parser.parse_args()
     if args.action == "files":
         print(*FILES, sep="\n")
         return
+    if args.action == "github":
+        github(args.root)
     if args.action == "pull":
         if args.port and not args.host:
             parser.error("--port requires --host")
