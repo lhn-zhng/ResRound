@@ -7,6 +7,8 @@ import torch
 import triton
 import triton.language as tl
 
+from triton.language.extra.cuda import libdevice
+
 from .eden_cuda import _decode_tile, _estimate_values, _noise
 from .rotation_cuda import _transform
 from .cuda_quantize import _maximum
@@ -14,24 +16,50 @@ from ..native_reference.joint_fit import _codes, _level
 
 
 @triton.jit
-def _row16(X, Peak, Out, Global, GROUPS: tl.constexpr):
+def _row16(X, Peak, Out, Global, GROUPS: tl.constexpr, METIS: tl.constexpr = False,
+           SR: tl.constexpr = False):
     # BF16 input, full tiles, no metadata. Compute the correctly rounded
     # global scale here to avoid three scalar kernels per projection input.
     pid = tl.program_id(0)
     idx = pid * (16 * GROUPS) + tl.arange(0, 16 * GROUPS)
     x = tl.load(X + idx).to(tl.float32).reshape(GROUPS, 16)
-    scale = tl.div_rn(tl.load(Peak), 2688.)
-    if pid == 0:
-        tl.store(Global, scale)
-    a = tl.abs(x)
-    peak = tl.reduce(a, 1, _maximum)
-    micro = tl.minimum(tl.div_rn(peak, 6. * _maximum(scale, 1.e-35)), 448.,
-                       propagate_nan=tl.PropagateNan.ALL).to(tl.float8e4nv)
-    step = micro.to(tl.float32) * scale
-    code = _codes(a * tl.div_rn(1., _maximum(step, 1.e-35))[:, None])
-    level = _level(code)
-    value = tl.where(x < 0., -level, level) * step[:, None]
+    if METIS:
+        # Match PyTorch CUDA scalar division by 6 and tensor division by scale.
+        # Peak supplies the FP32 decoding step. Global supplies PyTorch noise.
+        step = tl.load(Peak)
+        a = tl.abs(x)
+        raw = tl.reduce(a, 1, _maximum) * 0.1666666716337204 + 1.e-9
+        z = tl.div_rn(a, (raw * .5)[:, None])
+        z = z - (tl.maximum(z - 4., 0.) * .5 + tl.maximum(z - 8., 0.) * .25)
+        if SR:
+            z = z + (tl.load(Global + idx).reshape(GROUPS, 16) - .5)
+        z = libdevice.rint(z)
+        level = (z + (tl.maximum(z - 4., 0.) + tl.maximum(z - 6., 0.) * 2.)) * .5
+        decoded = tl.div_rn(raw, step).to(tl.float8e4nv).to(tl.float32) * step
+        value = tl.where(x < 0., -level, level) * decoded[:, None]
+    else:
+        scale = tl.div_rn(tl.load(Peak), 2688.)
+        if pid == 0:
+            tl.store(Global, scale)
+        a = tl.abs(x)
+        peak = tl.reduce(a, 1, _maximum)
+        micro = tl.minimum(tl.div_rn(peak, 6. * _maximum(scale, 1.e-35)), 448.,
+                           propagate_nan=tl.PropagateNan.ALL).to(tl.float8e4nv)
+        step = micro.to(tl.float32) * scale
+        code = _codes(a * tl.div_rn(1., _maximum(step, 1.e-35))[:, None])
+        level = _level(code)
+        value = tl.where(x < 0., -level, level) * step[:, None]
     tl.store(Out + idx, value.reshape(16 * GROUPS))
+
+
+def metis_row16(x, peak, sr):
+    # Only dense complete rows enter this path. One uniform draw per element.
+    step = (peak / 6 + 1.e-9) / 448
+    noise = torch.rand_like(x, dtype=torch.float32) if sr else x
+    out = torch.empty_like(x, dtype=torch.float32)
+    with torch.cuda.device(x.device):
+        _row16[(x.numel() // 2048,)](x, step, out, noise, 128, True, sr, enable_fp_fusion=False)
+    return out
 
 
 def row16(x, amax):

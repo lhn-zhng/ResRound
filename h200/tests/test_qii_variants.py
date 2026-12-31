@@ -129,6 +129,41 @@ class Variants(unittest.TestCase):
             variants.install(full, 'metis', split=False)
         self.assertEqual(sum(p.numel() for p in full.parameters()), 4055502272)
 
+    @unittest.skipUnless(torch.cuda.is_available(), 'CUDA/Triton regression')
+    def test_variant_fast_paths(self):
+        for method in ('metis', 'chon'):
+            net = Qwen('quartet_ii', config=self.cfg, recompute=5).cuda().bfloat16()
+            variants.install(net, method)
+            tokens = torch.arange(32, device='cuda').view(1, -1)
+            def run(flag):
+                net.zero_grad(set_to_none=True)
+                torch.manual_seed(101)
+                with patch.dict(os.environ, H200_VARIANT_FAST=flag, H200_QWEN_QDQ='1'):
+                    loss = net(tokens, tokens)
+                    loss.backward()
+                return [loss.detach()] + [p.grad for p in net.parameters()] + [torch.cuda.get_rng_state()]
+            for a, b in zip(run('0'), run('1')):
+                self.assertTrue(torch.equal(a, b), method)
+
+    def test_metis_replay_reuses_only_its_own_sketch(self):
+        n = Qwen('quartet_ii', config=self.cfg, recompute=5).bfloat16()
+        variants.install(n, 'metis')
+        tokens = torch.arange(32).view(1, -1)
+        def run(flag):
+            n.zero_grad(set_to_none=True)
+            torch.manual_seed(23)
+            with patch.dict(os.environ, H200_VARIANT_FAST=flag), patch.object(
+                    torch, 'svd_lowrank', wraps=torch.svd_lowrank) as svd:
+                loss = n(tokens, tokens)
+                loss.backward()
+            return svd.call_count, [loss] + [p.grad for p in n.parameters()] + [torch.get_rng_state()]
+        ref_calls, ref = run('0')
+        calls, fast = run('1')
+        self.assertEqual(ref_calls, 5*7*3)
+        self.assertEqual(calls, 5*7*2)
+        for a, b in zip(ref, fast):
+            self.assertTrue(torch.equal(a, b))
+
     def test_recompute(self):
         cfg = Config(5,128,256,4,2,32,512,32)
         for variant in ('metis','chon'):

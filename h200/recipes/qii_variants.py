@@ -1,9 +1,19 @@
 """Hopper CHON and Metis numerical experiments. GEMMs run in BF16."""
+from contextlib import contextmanager
+from contextvars import ContextVar
+import os
 import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .core import quantize, te_backward
+from .core import quantize, te_backward, _absolute_max
+from .acceleration import enabled
+
+
+def _fast(a):
+    return (a.is_cuda and os.getenv("H200_VARIANT_FAST", "1") == "1"
+            and a.is_contiguous() and a.shape[1] % 16 == 0
+            and 0 < a.numel() < 2**31 and enabled(a))
 
 
 def _q(x, *, tile=1, sr=False):
@@ -14,12 +24,27 @@ def _q(x, *, tile=1, sr=False):
     return quantize(x.contiguous(), tile=tile, stochastic=sr, metadata=False).value[:, :n]
 
 
-def patch(x, w):
+def patch(x, w, *, encoded=False):
     """Online HCP (S-O2-B). Each selected column contributes two cross terms."""
-    xq, wq = _q(x), _q(w, tile=16)
+    if encoded:
+        ax, aw = _absolute_max(x), _absolute_max(w)
+        xq = quantize(x, amax=ax, metadata=False).value
+        wq = quantize(w, amax=aw, tile=16, metadata=False).value
+    else:
+        xq, wq = _q(x), _q(w, tile=16)
     rx, rw = x - xq, w - wq
     score = rx.abs().mean(0, dtype=torch.float32) + rw.abs().mean(0, dtype=torch.float32)
     idx = score.topk(max(1, round(.0909 * x.size(1)))).indices
+    if encoded:
+        # BF16 QDQ values cannot exceed the BF16 global maximum. The nearest
+        # residual is also bounded by it. A 16-aligned prefix keeps its grid.
+        def extend(prefix, first, second, amax, tile):
+            tail = torch.cat((first.index_select(1, idx), second.index_select(1, idx)), 1)
+            n = tail.size(1)
+            tail = F.pad(tail, (0, -n % 16)) if n % 16 else tail
+            tail = quantize(tail, tile=tile, amax=amax, metadata=False).value
+            return torch.cat((prefix, tail[:, :n]), 1)
+        return extend(xq, xq, rx, ax, 1), extend(wq, rw, wq, aw, 16)
     return (torch.cat((x, xq.index_select(1, idx), rx.index_select(1, idx)), 1),
             torch.cat((w, rw.index_select(1, idx), wq.index_select(1, idx)), 1))
 
@@ -28,7 +53,11 @@ class _HCP(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, w):
         ctx.save_for_backward(x, w)
-        a, b = patch(x.reshape(-1, x.size(-1)), w)
+        flat = x.reshape(-1, x.size(-1))
+        if x.dtype == w.dtype == torch.bfloat16 and _fast(flat) and _fast(w):
+            a, b = patch(flat, w, encoded=True)
+            return F.linear(a, b).view(*x.shape[:-1], -1)
+        a, b = patch(flat, w)
         return F.linear(_q(a), _q(b, tile=16)).view(*x.shape[:-1], -1)
 
     @staticmethod
@@ -58,6 +87,9 @@ METIS_RANK = 16
 
 def _metis_qdq(a, *, sr=False):
     """FP32 1x16 E2M1 simulation. Only decoding uses E4M3-rounded scales."""
+    if (a.dtype in (torch.bfloat16, torch.float32) and a.numel() % 2048 == 0 and _fast(a)):
+        from .paired_eden import metis_row16
+        return metis_row16(a, _absolute_max(a), sr)
     n = a.size(-1)
     a = F.pad(a.float(), (0, -n % 16)) if n % 16 else a.float()
     blocks = a.reshape(a.size(0), -1, 16)
@@ -74,11 +106,39 @@ def _metis_qdq(a, *, sr=False):
     return (z * blocks.sign() * .5 * decoded).reshape_as(a)[:, :n]
 
 
-def _dynamic(a, *, sr):
+_sketches = ContextVar("metis_checkpoint_sketches", default=None)
+
+
+@contextmanager
+def _use_sketches(sketches, replay):
+    token = _sketches.set((sketches, replay))
+    try:
+        yield
+    finally:
+        _sketches.reset(token)
+
+
+def metis_contexts():
+    # One non-reentrant checkpoint, one microbatch. Qwen has no dropout.
+    # Checkpoint restores external RNG state after the replay. Reuse only
+    # this exact forward's X factors, never a different projection/step or G.
+    sketches = {}
+    return _use_sketches(sketches, False), _use_sketches(sketches, True)
+
+
+def _dynamic(a, *, sr, key=None):
     """One SVD per logical projection and microbatch, with no history reuse."""
     a = a.float()
     k = min(METIS_RANK, *a.shape)
-    u, s, v = torch.svd_lowrank(a, q=k, niter=2)
+    cache = None if sr or key is None else _sketches.get()
+    if cache is not None and cache[1]:
+        u, s, v = cache[0][key]
+    else:
+        u, s, v = torch.svd_lowrank(a, q=k, niter=2)
+        if cache is not None:
+            if key in cache[0]:
+                raise RuntimeError("Reused Metis projection in a single checkpoint")
+            cache[0][key] = (u, s, v)
     diag = s.diag()
     residual = a - (u @ diag) @ v.T
     # The left vectors share scales along tokens, not along the rank.
@@ -90,7 +150,7 @@ def _dynamic(a, *, sr):
 class _MetisResidual(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, residual):
-        a = _dynamic(x.reshape(-1, x.size(-1)), sr=False).to(x.dtype)
+        a = _dynamic(x.reshape(-1, x.size(-1)), sr=False, key=residual).to(x.dtype)
         rq = _metis_qdq(residual).to(x.dtype)
         ctx.save_for_backward(a, rq)
         ctx.shape = x.shape

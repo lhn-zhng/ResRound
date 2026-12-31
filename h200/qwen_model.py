@@ -1,6 +1,7 @@
 """Qwen3 dense pretraining. Input/output weights are tied as in the 40B run."""
 from dataclasses import dataclass
 import math
+import os
 
 import torch
 from torch import nn
@@ -117,7 +118,13 @@ class Qwen(nn.Module):
         cos, sin = self.cos[:tokens.size(1)], self.sin[:tokens.size(1)]
         for i, layer in enumerate(self.layers):
             if self.training and i < self.recompute:
-                x = checkpoint(layer, x, cos, sin, use_reentrant=False, preserve_rng_state=bool(getattr(self, 'variant', '')))
+                variant = getattr(self, 'variant', '')
+                options = {}
+                if variant == 'metis' and os.getenv("H200_VARIANT_FAST", "1") == "1":
+                    from .recipes.qii_variants import metis_contexts
+                    options['context_fn'] = metis_contexts
+                x = checkpoint(layer, x, cos, sin, use_reentrant=False,
+                               preserve_rng_state=bool(variant), **options)
             else:
                 x = layer(x, cos, sin)
         x = norm(x, self.final)
