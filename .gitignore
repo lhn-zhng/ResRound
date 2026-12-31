@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.pt
+.stage-qwen-*
+*.so
+*.dylib
+.DS_Store
