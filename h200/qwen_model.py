@@ -39,7 +39,7 @@ def norm(x, w, cos=None, sin=None, groups=1):
 class Projection(nn.Linear):
     def __init__(self, inputs, outputs, recipe):
         super().__init__(inputs, outputs, bias=False)
-        self.recipe = recipe
+        self.recipe = "quartet_ii_46" if recipe == "quartet_ii" else recipe
 
     def forward(self, x):
         if not self.training or self.recipe == "bf16":

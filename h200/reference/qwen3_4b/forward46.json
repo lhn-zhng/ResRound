@@ -1,0 +1,18 @@
+{
+  "2048": {
+    "codes": "e88c2d34f0091f3217abcc340f554cc43f7260b96484a735a161f667b922d1d1",
+    "scales": "d857f46d04a1216c6f951c7eb115a19df1d5a7054b3f642de2ac9c6b49b716de"
+  },
+  "2560": {
+    "codes": "e89faa186e9820761ea004717eee9b04c0e25cb088bcbe280380cc1afc53f78f",
+    "scales": "c84fb8a81365d1f205e0262f52b8d725fcd33e171f9a9d61fd0bddb4a042364a"
+  },
+  "4096": {
+    "codes": "be91468cb07e53875f4f6bd6ee6ad9d4def9c2276b335f304c6e882b6c66d553",
+    "scales": "8846f76f3e7f95e237f8db22da2fc6426e51b83b044e793fe25908eb1817683b"
+  },
+  "9728": {
+    "codes": "a14879a408bd891ec778e1465fd8cf55b80c1d869071dcdee58b2ea00aa495d7",
+    "scales": "eaa7e8949e3001d5f81062f90cd5f9704f2b3f642ab22ef87ccbff5c0e7162fe"
+  }
+}

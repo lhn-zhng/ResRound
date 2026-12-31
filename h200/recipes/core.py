@@ -379,24 +379,32 @@ _rounding_counter = 0
 _rotation_bank = None
 
 
-def sign_batch(start, count, rank, pin=False):
+def global_keys(step_index, rank, world, accum, projections):
+    """Seeds indexed by global microbatch, independent of the owning DP rank."""
+    for micro in range(accum):
+        global_micro = (step_index * accum + micro) * world + rank
+        for j in range(projections):
+            yield _key(42, 10000, 0, global_micro * projections + j + 1)
+
+
+def sign_batch(start, count, rank, pin=False, keys=None):
     """Prepare the original independent CPU seeds without a transfer per projection."""
     buf = torch.empty((count, 128), device="cpu", dtype=torch.int64, pin_memory=pin)
     gen = torch.Generator(device="cpu")
     for i, row in enumerate(buf):
-        gen.manual_seed(_key(42, 10000, rank, start + i + 1))
+        gen.manual_seed(keys[i] if keys is not None else _key(42, 10000, rank, start + i + 1))
         torch.randint(0, 2, (128,), generator=gen, out=row)
     return buf.mul_(2).sub_(1)
 
 
 @contextmanager
-def rotations(signs):
+def rotations(signs, keys=None):
     # Like the existing rounding counter, the bank belongs to one train process.
     global _rotation_bank
     if _rotation_bank is not None:
         raise RuntimeError("Nested rotation batches")
     basis = _hadamard_transpose(128, signs.device)
-    _rotation_bank = (_rounding_counter + 1, signs, basis * signs.bfloat16()[:, :, None])
+    _rotation_bank = (_rounding_counter + 1, signs, basis * signs.bfloat16()[:, :, None], keys)
     try:
         yield
     finally:
@@ -458,6 +466,14 @@ _ABLATION = {
 }
 
 
+def _qwen46(x):
+    from .acceleration import enabled
+    if enabled(x):
+        from .qwen46 import encode
+        return encode(x.contiguous(), _absolute_max(x))[0]
+    return quantize(x, four_six=True, metadata=False).value
+
+
 def _projection_weights(weight, recipe, tile, radius, use_packed, needs_master, replay_only):
     from .weight_cache import active_weight_cache
     cache = active_weight_cache()
@@ -468,8 +484,12 @@ def _projection_weights(weight, recipe, tile, radius, use_packed, needs_master, 
     master = weight.bfloat16()
     shared = recipe == "shared_residual"
     peak = _absolute_max(master) if shared else None
-    quantized = quantize(master, tile=tile, radius=radius, amax=peak, metadata=shared, decode=not shared)
-    projection, tail, effective = quantized.value, None, None
+    if recipe == "quartet_ii_46":
+        projection = _qwen46(master)
+    else:
+        quantized = quantize(master, tile=tile, radius=radius, amax=peak, metadata=shared, decode=not shared)
+        projection = quantized.value
+    tail, effective = None, None
     if shared:
         if use_packed:
             from .pair_fit import fit_pairs
@@ -504,7 +524,7 @@ class _Linear(torch.autograd.Function):
         shape = (*x.shape[:-1], weight.size(0))
         sar = recipe in _ABLATION or recipe in ('sar','strong_no_residual','shared_residual','dense_residual')
         strong = recipe in _ABLATION or recipe in ('strong_no_residual','shared_residual','dense_residual')
-        quartet = recipe == 'quartet_ii'
+        quartet = recipe in ("quartet_ii", "quartet_ii_46")
         te = recipe in ('nvfp4', 'sar')
         corrected = recipe.endswith('_corrected')
         ctx.recipe = recipe
@@ -525,7 +545,10 @@ class _Linear(torch.autograd.Function):
             weight, recipe, tile, wr, pack, needs_master=sar, replay_only=omit_output)
         if not omit_output or quartet or corrected:
             dense, protected = split_sar(xf) if sar else (xf, None)
-            qx = quantize(dense, radius=xr, protect_zero=bool(xr), metadata=False)
+            if recipe == "quartet_ii_46":
+                qx = Quantized(_qwen46(dense), None, None, None)
+            else:
+                qx = quantize(dense, radius=xr, protect_zero=bool(xr), metadata=False)
         # Strong recipes use original full X for dW; standalone Quartet requantizes Xq.
         rounded = projection if effective is None else effective
         if corrected:
@@ -568,8 +591,10 @@ class _Linear(torch.autograd.Function):
                 signs = (torch.randint(0,2,(128,),generator=rng)*2-1).to(x.device, non_blocking=True)
                 matrix = _signed_rotation(signs) if enabled(g) else None
             else:
-                start, vectors, matrices = _rotation_bank
+                start, vectors, matrices, keys = _rotation_bank
                 pos = _rounding_counter - start
+                if keys is not None:
+                    seed = keys[pos]
                 signs = vectors[pos]
                 matrix = matrices[pos] if enabled(g) else None
             dx = _qii_product(g, w.T, signs, _key(seed,'g'), _key(seed,'w'), matrix)
@@ -584,7 +609,7 @@ class _Linear(torch.autograd.Function):
 def linear(x, weight, bias, recipe, role):
     if recipe == 'bf16':
         return F.linear(x.bfloat16(),weight.bfloat16(),None if bias is None else bias.bfloat16())
-    if recipe not in _ABLATION and recipe not in ('nvfp4','sar','quartet_ii','strong_no_residual','shared_residual','dense_residual'):
+    if recipe not in _ABLATION and recipe not in ('nvfp4','sar','quartet_ii','quartet_ii_46','strong_no_residual','shared_residual','dense_residual'):
         raise ValueError(f"Unsupported H200 projection recipe {recipe!r}")
     from .weight_cache import capture_checkpoint_output, replays_terminal_projection, take_checkpoint_output
     replayed = take_checkpoint_output(role) if role in ("fc1", "qkv") else None

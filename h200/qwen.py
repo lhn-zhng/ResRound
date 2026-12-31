@@ -51,6 +51,8 @@ def arguments():
     p.add_argument("--separate-eden", action="store_true")
     p.add_argument("--standard-qdq", action="store_true")
     p.add_argument("--no-cache", action="store_true")
+    p.add_argument("--reference-100", action="store_true",
+                   help="Portable step-zero initialization and audits of the first 100 real updates")
     p.add_argument("--smoke-cpu", action="store_true", help="Tiny synthetic model for CI, no 4B metrics")
     return p.parse_args()
 
@@ -104,12 +106,15 @@ def inputs(data, cfg, step, rank, world, micro, batch, synthetic=False):
 
 
 @torch.no_grad()
-def evaluate(net, data, batch, micro, world, rank, device):
+def evaluate(net, data, batch, micro, world, rank, device, audit=None):
     net.eval()
     total = torch.zeros((), device=device)
     count = 0
     for i in range(1 if data is None else 8):
-        rows = inputs(data, net.config, i, rank, world, micro, batch, data is None).to(device)
+        rows = inputs(data, net.config, i, rank, world, micro, batch, data is None)
+        if audit:
+            audit.samples("valid", i + 1, rows, micro)
+        rows = rows.to(device)
         for block in rows.split(micro):
             total += net(block[:, :-1], block[:, 1:])
             count += 1
@@ -160,6 +165,10 @@ def run(a):
                      steps=STEPS, standard_qdq=a.standard_qdq, separate_eden=a.separate_eden, overlap=not a.no_overlap,
                      data=[train.signature, valid.signature] if train else "synthetic",
                      accel=os.getenv("H200_ACCEL", "auto"), cache=not a.no_cache)
+    if a.recipe == "quartet_ii":
+        signature["forward_grid"] = "1x16-4/6-XW"
+    if a.reference_100:
+        signature.update(init="pcg64-normal-v1", rng_layout="global-micro-v1")
     out = a.out
     out.mkdir(parents=True, exist_ok=True)
     if rank == 0:
@@ -188,6 +197,9 @@ def run(a):
         # Keep the FP32 trigonometric table. Only trainable weights are BF16.
         for param in net.parameters():
             param.data = param.data.bfloat16()
+    if a.reference_100 and not a.resume and rank == 0:
+        from .qwen_audit import initialize
+        initialize(net)
     opt = ShardedAdam(net, world, rank, overlap=not a.no_overlap)
     if a.resume:
         shard = checkpoints[-1].parent / f"rank-{rank}.pt"
@@ -204,6 +216,10 @@ def run(a):
     record("start", step=start, device="cpu" if a.smoke_cpu else torch.cuda.get_device_name(device),
            torch=str(torch.__version__), parameters=sum(p.numel() for p in net.parameters()),
            benchmark=a.benchmark, warmup=a.warmup if a.benchmark else 0, **signature)
+    audit = None
+    if a.reference_100:
+        from .qwen_audit import Audit
+        audit = Audit(net, opt, signature, record, start, rank, world)
     times = []
     cache = 8192 if a.recipe == "quartet_ii" and not a.no_cache and (accum > 1 or a.recompute) else 0
     with ThreadPoolExecutor(1) as pool:
@@ -211,10 +227,12 @@ def run(a):
 
         def prepare(i):
             block = inputs(train, cfg, i, rank, world, a.micro, batch, a.synthetic)
-            signs = None
+            signs = keys = None
             if a.recipe == "quartet_ii":
-                signs = core.sign_batch(i * count, count, rank, pin=device.type == "cuda")
-            return block, signs
+                if a.reference_100:
+                    keys = list(core.global_keys(i, rank, world, accum, cfg.layers * 4))
+                signs = core.sign_batch(i * count, count, rank, pin=device.type == "cuda", keys=keys)
+            return block, signs, keys
 
         def prefetch(i):
             return pool.submit(prepare, i)
@@ -226,22 +244,32 @@ def run(a):
                 barrier()
                 torch.cuda.synchronize()
                 tick = window_start = time.perf_counter()
-            rows, signs = future.result()
+            rows, signs, keys = future.result()
+            if audit and step <= 100:
+                audit.begin(step, rows, a.micro, keys)
             rows = rows.to(device, non_blocking=True)
-            bank = core.rotations(signs.to(device, non_blocking=True)) if signs is not None else nullcontext()
+            bank = core.rotations(signs.to(device, non_blocking=True), keys) if signs is not None else nullcontext()
             if step < end or (a.benchmark and step < STEPS):
                 future = prefetch(step)
             total = torch.zeros((), device=device)
             opt.begin()
             with weight_cache(cache), bank:
                 for i, block in enumerate(rows.split(a.micro)):
+                    if audit:
+                        audit.capture = (step == 1 and i == 0 and rank == 0)
                     loss = net(block[:, :-1], block[:, 1:])
                     opt.backward(loss, i, accum)
+                    if audit and audit.capture:
+                        audit.finish_probe(loss, accum)
                     total += loss.detach()
             if a.recipe == "quartet_ii" and core._rounding_counter != step * accum * cfg.layers * 4:
                 raise RuntimeError("Unexpected number of Quartet II backward calls")
             lr = lr_at(step-1)
+            if audit and step <= 100:
+                audit.before_update(step)
             grad = opt.step(lr)
+            if audit and step <= 100:
+                audit.after_update(step, grad)
             if world > 1:
                 dist.all_reduce(total)
             value = total.item() / (world * accum)
@@ -260,7 +288,7 @@ def run(a):
                    seconds=elapsed, tokens_per_second=batch*cfg.length/elapsed, peak_bytes=int(peak))
             if not a.benchmark:
                 if step in EVAL or step == end:
-                    score = evaluate(net, valid, batch, a.micro, world, rank, device)
+                    score = evaluate(net, valid, batch, a.micro, world, rank, device, audit if step == 100 else None)
                     record("validation", step=step, bf16_loss=score, samples=batch*(8 if valid else 1))
                 if step % a.save_every == 0 or step == end:
                     save(out, opt, signature, step, rank, a.keep_last)
