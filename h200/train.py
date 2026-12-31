@@ -266,7 +266,7 @@ def run():
         initialize(net, args.init_hf)
     if args.qii_variant:
         from .recipes.qii_variants import install
-        signature.update(qii_variant=args.qii_variant, variant_version=1)
+        signature.update(qii_variant=args.qii_variant, variant_version=2 if args.qii_variant == "metis" else 1)
         install(net, args.qii_variant, split=not args.resume and rank == 0)
     restored = None
     start = 0

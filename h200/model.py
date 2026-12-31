@@ -51,7 +51,7 @@ class Projection(nn.Module):
         if self.recipe == "metis" or (self.training and self.recipe == "chon"):
             from .recipes.qii_variants import chon, metis
             with torch.autocast(x.device.type, enabled=False):
-                y = (metis(x, self.impl) if self.recipe == "metis" else
+                y = (metis(x.bfloat16(), self.impl) if self.recipe == "metis" else
                      chon(x.bfloat16(), self.impl.weight.bfloat16(), self.v_layout))
                 return y if self.impl.bias is None else y + self.impl.bias.to(y.dtype)
         if not self.training:

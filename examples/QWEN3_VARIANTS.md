@@ -14,7 +14,7 @@ export INIT_FILE=/shared/qwen3-4b-step0.pt
 export RECIPE=qii
 
 OUT=/shared/runs/chon-50  bash examples/qwen3_100.sh quick --qii-variant chon
-OUT=/shared/runs/metis-50 bash examples/qwen3_100.sh quick --qii-variant metis
+OUT=/shared/runs/metis-v2-50 bash examples/qwen3_100.sh quick --qii-variant metis
 ```
 
 16 卡和 32 卡分别设置 NNODES 为 2 和 4。GBS 192、MBS 3、序列长 4096，分别累积 4 和 2 次。默认重算 36 层。可用 DRY_RUN=1 检查启动参数。快速模式在第 50 步执行统一 BF16 验证。两种方法尚无实测参考轨迹，`STRUCTURAL ONLY` 仅表示配置、起点、数据、日程和日志覆盖检查通过。禁止拿原 Quartet II 的数值当作它们的目标曲线。
@@ -34,6 +34,24 @@ RECIPE=qii QII_VARIANT=chon OUT=/shared/runs/chon-50 RESUME=1 MICRO_BATCH=3 RECO
 
 这两套是独立实现的实验对照，按 NVFP4 量化后解码到 BF16 做乘法。不能据此报告原生 FP4 吞吐。两套都使用 BF16 attention core、嵌入和输出头。没有在 H200 上验证过端到端收敛、性能和峰值显存。
 
-- [CHON](https://arxiv.org/abs/2602.02047) 采用在线 HCP。先用激活 1×16 和权重 16×16 量化，按两侧逐通道平均绝对残差之和选取 9.09% 的列，四舍五入到整数。按 Algorithm 1 拼接原矩阵和两组交叉补偿列后重新编码，末尾不足 16 的块补零。最后 4 个 Transformer 层保持 BF16。其余层里按组拆出 V 投影，保留 V 的 BF16 前反向，Q 和 K 仍走 HCP。主分支反向复用本库的 TE 风格 SR 和 RHT16，掩码选择不求导。每个本地微批都重新选列。
-- [Metis](https://proceedings.iclr.cc/paper_files/paper/2026/file/7740c0dc79dc282a29384ceb9d3b2408-Paper-Conference.pdf) 按式 (1)–(2) 实现。初始化时把每个投影权重拆成可训练残差及 U、S、Vᵀ 三个参数，S 从对角矩阵开始。激活和输出梯度在每个微批动态分解。两边因子与残差分别按 1×16 做带随机舍入的 NVFP4 编码，中间矩阵和奇异值保持高精度。验证时合并有效权重。选择各矩阵较短边的 1.5% 作为秩，取最近整数，至少为 1。使用整个微批、随机 SVD、8 个额外基向量和一次幂迭代，未使用跨批子空间缓存。上述细节是本实现的选择。Qwen 权重秩为 38，参数总量从 4,022,468,096 增至 4,090,616,384。记录分解前的源摘要和分解后各副本的实际摘要，低秩分解及 BF16 舍入会改变初始表示。
-- 原 [Metis 代码](https://github.com/sii-research/Metis/tree/8e567badae983bcdf4429560a7f8252a2a963a1e) 的启动参数、量化器注册和论文公式存在差异。这里按论文公式实现，未宣称与作者训练逐位等价。
+### CHON
+
+依据[论文图 9、§4 及附录 C.3](https://arxiv.org/pdf/2602.02047#page=20)，HCP 只在前向使用，RHT 只在权重梯度乘法中使用。最后四层及其余层的 V 投影保留 BF16 前反向。对其余线性层采用以下配置。
+
+| 乘法 | 操作数与量化方式 |
+| --- | --- |
+| FPROP | X 按 1×16，W 按 16×16，均最近舍入。按双方逐通道平均绝对误差之和选取 9.09% 的列，按算法 1 拼接交叉补偿项后重新编码。 |
+| DGRAD | dY 逐行 1×16 随机舍入，原 W 的转置按 16×16 最近舍入，不做 RHT。 |
+| WGRAD | 对 dYᵀ 和原 Xᵀ 的归约维应用同一组带符号 RHT16。两者均逐行 1×16，前者随机舍入，后者最近舍入。 |
+
+这是动态 HCP 移植版。每个微批重新选列，Q、K 合并打分，反向不对掩码求导。未找到可核验的 CHON 官方训练源码。附录 C.3 的前向一维、反向二维描述针对 GLA。对 Softmax Qwen，逐操作数的分块、舍入及固定符号向量沿用本仓库的 TE 风格实现。
+
+### SVD-Metis v2
+
+对照作者的 [Qwen3-0.6B 启动脚本](https://github.com/sii-research/Metis/blob/21bcea3c362024d69849a22c2799e144f0341f2b/run_qwen_nvfp4_svdmetis.sh#L48-L67)、[线性层](https://github.com/sii-research/Metis/blob/21bcea3c362024d69849a22c2799e144f0341f2b/Metis/bitlinear.py)和[量化器](https://github.com/sii-research/Metis/blob/21bcea3c362024d69849a22c2799e144f0341f2b/Metis/quant.py#L200-L278)。这是该脚本在 4B 上的移植。更新前的 Metis v1 检查点与本版不兼容，请从同一份 step0 在新目录启动。
+
+- 每层分别处理 Q、K、V、O、gate、up、down。以步骤 0 的权重做一次完整 FP32 SVD，截断至秩 16，训练残差 R、U、奇异值向量 s 和 Vᵀ。训练中不执行周期性合并。Qwen3-4B 共 4,055,502,272 个参数。
+- 低秩分支使用原始 X、dY 做常规前反向。残差分支对 X、dY 独立做微批 SVD（q=16，niter=2）。Uᵀ、Vᵀ、剩余矩阵分别编码，奇异值保持高精度。无跨步缓存。
+- X 和 R 前向最近舍入，反向对 dY 随机舍入，复用前向已重建的 X 和 R。按行 1×16，用原始块尺度选 E2M1 编码，解码才将尺度舍入为 E4M3。
+- 沿用本仓库的 BF16 参数存储与 GEMM、FP32 优化器主权重、统一的 40B 日程和 BF16 合并权重验证。SVD 与量化计算使用 FP32。秩 16 来自作者 0.6B 示例，未在 4B 上调参。初始化比普通 QII 慢。
+- CPU 单层 FP32 核对覆盖 128→128、128→256、256→128 和 128→32。固定相同输入、权重与随机状态，输出及 X、R、U、s、Vᵀ 的梯度与上述作者代码逐位相同。该检查不代表完整 BF16 轨迹相同。

@@ -186,8 +186,8 @@ def run(a):
     variant = getattr(a, "qii_variant", None)
     qii = a.recipe == "quartet_ii" and not variant
     if variant:
-        signature.update(qii_variant=variant, variant_version=1, cache=False,
-                         forward_grid="hcp-9.09-last4-v" if variant == "chon" else "spectral-1.5-sr")
+        signature.update(qii_variant=variant, variant_version=2 if variant == "metis" else 1, cache=False,
+                         forward_grid="hcp-9.09-last4-v" if variant == "chon" else "svd16-split-rtn-xw-sr-grad")
     if qii:
         signature["forward_grid"] = "1x16-4/6-XW"
     if a.reference_100:

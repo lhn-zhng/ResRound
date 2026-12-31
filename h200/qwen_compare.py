@@ -52,11 +52,13 @@ def validate(events, steps=100):
     if variant is not None:
         require(name == "quartet_ii" and variant in ("metis", "chon"), "Invalid QII variant")
         name = variant
-        target.update(variant_version=1, cache=False,
-                      forward_grid="hcp-9.09-last4-v" if name == "chon" else "spectral-1.5-sr")
+        target.update(variant_version=2 if name == "metis" else 1, cache=False,
+                      forward_grid="hcp-9.09-last4-v" if name == "chon" else "svd16-split-rtn-xw-sr-grad")
         if name == "metis":
-            target["parameters"] += 36 * sum((a + b + 38) * 38 for a, b in
-                                              [(6144,2560),(2560,4096),(19456,2560),(2560,9728)])
+            # Separate Q/K/V/O and gate/up/down, each with rank-16 U, s and V.
+            dims = [(4096, 2560), (1024, 2560), (1024, 2560), (2560, 4096),
+                    (9728, 2560), (9728, 2560), (2560, 9728)]
+            target["parameters"] += 36 * sum((a + b + 1) * 16 for a, b in dims)
     if name == "quartet_ii":
         target["forward_grid"] = "1x16-4/6-XW"
     for k, v in target.items():

@@ -34,6 +34,8 @@ class _HCP(torch.autograd.Function):
     @staticmethod
     def backward(ctx, g):
         x, w = ctx.saved_tensors
+        # CHON Fig. 9 / C.3: HCP only in FPROP, RHT only in WGRAD.
+        # For softmax Qwen we use TE's operand-specific rounding and tiles.
         dx, dw = te_backward(g, x, w)
         return dx.view_as(x), dw
 
@@ -49,52 +51,113 @@ def chon(x, w, v_layout):
     return torch.cat([a.unflatten(-1, (groups, -1)) for a in (qk, v)], -1).flatten(-2)
 
 
-def spectral_rank(shape):
-    return max(1, round(.015 * min(shape)))
+# Qwen SVD-Metis, sii-research/Metis 21bcea3 (run_qwen_nvfp4_svdmetis.sh).
+# This is independent of the TE/Quartet quantizers, including scale rounding.
+METIS_RANK = 16
 
 
-def _svd(a):
-    k = spectral_rank(a.shape)
-    u, s, v = torch.svd_lowrank(a.float(), q=min(k + 8, min(a.shape)), niter=1)
-    return u[:, :k].contiguous(), s[:k], v[:, :k].T.contiguous()
+def _metis_qdq(a, *, sr=False):
+    """FP32 1x16 E2M1 simulation. Only decoding uses E4M3-rounded scales."""
+    n = a.size(-1)
+    a = F.pad(a.float(), (0, -n % 16)) if n % 16 else a.float()
+    blocks = a.reshape(a.size(0), -1, 16)
+    scale = blocks.abs().amax(-1, keepdim=True) / 6 + 1e-9
+    # Map the E2M1 magnitudes (0,.5,1,1.5,2,3,4,6) to integer indices.
+    z = blocks.abs() / (scale * .5)
+    z.sub_((z - 4).relu_() * .5 + (z - 8).relu_() * .25)
+    if sr:
+        z.add_(torch.rand_like(z) - .5)
+    z.round_()
+    z.add_((z - 4).relu_() + (z - 6).relu_() * 2)
+    step = scale.amax() / 448
+    decoded = (scale / step).to(torch.float8_e4m3fn).float() * step
+    return (z * blocks.sign() * .5 * decoded).reshape_as(a)[:, :n]
 
 
-def _dynamic(a):
-    """Quantize singular vectors and residual separately, keeping singular values."""
-    u, s, vt = _svd(a)
-    residual = torch.addmm(a.float(), u*s, vt, alpha=-1).to(a.dtype)
-    left = _q(u.to(a.dtype), sr=True)
-    right = _q(vt.to(a.dtype), sr=True)
-    return torch.addmm(_q(residual, sr=True), (left*s).to(a.dtype), right)
+def _dynamic(a, *, sr):
+    """One SVD per logical projection and microbatch, with no history reuse."""
+    a = a.float()
+    k = min(METIS_RANK, *a.shape)
+    u, s, v = torch.svd_lowrank(a, q=k, niter=2)
+    diag = s.diag()
+    residual = a - (u @ diag) @ v.T
+    # The left vectors share scales along tokens, not along the rank.
+    left = _metis_qdq(u.T, sr=sr)
+    right = _metis_qdq(v.T, sr=sr)
+    return (left.T @ diag) @ right + _metis_qdq(residual, sr=sr)
 
 
-class _Metis(torch.autograd.Function):
+class _MetisResidual(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, residual, u, s, vt):
-        a = _dynamic(x.flatten(0, -2))
-        uq, vq, rq = (_q(t, sr=True) for t in (u, vt, residual))
-        ctx.save_for_backward(a, rq, uq, s, vq)
+    def forward(ctx, x, residual):
+        a = _dynamic(x.reshape(-1, x.size(-1)), sr=False).to(x.dtype)
+        rq = _metis_qdq(residual).to(x.dtype)
+        ctx.save_for_backward(a, rq)
         ctx.shape = x.shape
-        return torch.addmm(a @ rq.T, (a @ vq.T) @ s.T, uq.T).view(*x.shape[:-1], -1)
+        return F.linear(a, rq).view(*x.shape[:-1], -1)
 
     @staticmethod
     def backward(ctx, g):
-        a, rq, uq, s, vq = ctx.saved_tensors
-        d = _dynamic(g.reshape(-1, g.shape[-1]))
-        # W = R + U S V^T in nn.Linear layout. STE through the encoded operands.
-        du, av = d @ uq, a @ vq.T
-        dx = torch.addmm(d @ rq, du @ s, vq)
-        return dx.view(ctx.shape), d.T @ a, d.T @ (av @ s.T), du.T @ av, (du @ s).T @ a
+        a, rq = ctx.saved_tensors
+        d = _dynamic(g.reshape(-1, g.size(-1)), sr=True).to(a.dtype)
+        return (d @ rq).view(ctx.shape), d.T @ a
+
+
+def _projection(x, part, training):
+    r, u, s, vt = (t.to(x.dtype) for t in (part.weight, part.u, part.s, part.vt))
+    if not training:
+        # Uniform BF16 validation, including the effective low-rank weight.
+        return F.linear(x, torch.addmm(r, u * s, vt))
+    # Ordinary autograd uses the original X and G on this branch.
+    low_rank = F.linear(F.linear(x, vt) * s, u)
+    return low_rank + _MetisResidual.apply(x, r)
 
 
 def metis(x, layer):
-    if layer.training:
-        return _Metis.apply(x.bfloat16(), layer.weight.bfloat16(), layer.u.bfloat16(),
-                            layer.s.bfloat16(), layer.vt.bfloat16())
-    # Uniform BF16 evaluation uses the merged effective weight.
-    effective = torch.addmm(layer.weight.bfloat16(), layer.u.bfloat16() @ layer.s.bfloat16(),
-                            layer.vt.bfloat16())
-    return F.linear(x.bfloat16(), effective)
+    if not hasattr(layer, 'parts'):
+        return _projection(x, layer, layer.training)
+    outputs = [_projection(x, part, layer.training) for part in layer.parts]
+    if layer.qkv_groups:
+        outputs = [y.unflatten(-1, (layer.qkv_groups, -1)) for y in outputs]
+        return torch.cat(outputs, dim=-1).flatten(-2)
+    return torch.cat(outputs, dim=-1)
+
+
+def _factorize(part, split):
+    w = part.weight
+    k = min(METIS_RANK, *w.shape)
+    if split:
+        # Truncate the exact reduced SVD once. Subtract in FP32 before storing.
+        u, s, vt = torch.linalg.svd(w.float(), full_matrices=False)
+        u, s, vt = u[:, :k].contiguous(), s[:k].clone(), vt[:k].contiguous()
+        w.copy_(w.float() - (u @ s.diag()) @ vt)
+    else:
+        u, s, vt = (w.new_zeros(shape) for shape in ((len(w), k), (k,), (k, w.size(1))))
+    part.u, part.s, part.vt = (nn.Parameter(t.to(w.dtype)) for t in (u, s, vt))
+
+
+def _install_metis(mod, role, layout, split):
+    # Preserve the external Megatron layout while giving Q, K, V, gate and up
+    # independent rank budgets, random sketches and tensor scales.
+    if role not in ('qkv', 'fc1'):
+        _factorize(mod, split)
+        return
+    w = mod.weight
+    mod.qkv_groups = 0
+    if role == 'qkv':
+        groups, dim = layout
+        mod.qkv_groups = groups
+        grouped = w.view(groups, -1, w.size(1))
+        chunks = grouped.split((grouped.size(1) - 2 * dim, dim, dim), dim=1)
+    else:
+        chunks = w.chunk(2, dim=0)
+    mod.weight = None
+    mod.parts = nn.ModuleList()
+    for chunk in chunks:
+        part = nn.Module()
+        part.weight = nn.Parameter(chunk.reshape(-1, w.size(1)).contiguous())
+        _factorize(part, split)
+        mod.parts.append(part)
 
 
 @torch.no_grad()
@@ -122,13 +185,6 @@ def install(net, variant, split=True):
             else:
                 mod.recipe = variant
                 mod = mod if qwen else mod.impl
-                w = mod.weight
-                k = spectral_rank(w.shape)
-                if split:
-                    u, s, vt = _svd(w)
-                    # Use the stored factors for the residual subtraction.
-                    u, s, vt = u.to(w.dtype), s.diag().to(w.dtype), vt.to(w.dtype)
-                    w.sub_((u @ s) @ vt)
-                else:
-                    u, s, vt = (w.new_zeros(shape) for shape in ((len(w), k), (k, k), (k, w.size(1))))
-                mod.u, mod.s, mod.vt = map(nn.Parameter, (u, s, vt))
+                # GPT-2 has a single FC1 (no gated MLP).
+                logical_role = 'dense' if not qwen and net.cfg.gpt2 and role == 'fc1' else role
+                _install_metis(mod, logical_role, layout, split)
