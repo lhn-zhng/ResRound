@@ -53,13 +53,16 @@ def _row16(X, Peak, Out, Global, GROUPS: tl.constexpr, METIS: tl.constexpr = Fal
 
 
 def metis_row16(x, peak, sr):
-    # Only dense complete rows enter this path. One uniform draw per element.
+    # U.T is column-major. Draw in the original block layout so that SR uses
+    # exactly the reference noise for each element and consumes the same RNG.
     step = (peak / 6 + 1.e-9) / 448
-    noise = torch.rand_like(x, dtype=torch.float32) if sr else x
-    out = torch.empty_like(x, dtype=torch.float32)
+    rows = x.contiguous()
+    noise = (torch.rand_like(x.view(len(x), -1, 16), dtype=torch.float32).contiguous()
+             if sr else rows)
+    out = torch.empty_like(rows, dtype=torch.float32)
     with torch.cuda.device(x.device):
-        _row16[(x.numel() // 2048,)](x, step, out, noise, 128, True, sr, enable_fp_fusion=False)
-    return out
+        _row16[(x.numel() // 2048,)](rows, step, out, noise, 128, True, sr, enable_fp_fusion=False)
+    return out if x.is_contiguous() else torch.empty_like(x, dtype=out.dtype).copy_(out)
 
 
 def row16(x, amax):

@@ -87,7 +87,8 @@ METIS_RANK = 16
 
 def _metis_qdq(a, *, sr=False):
     """FP32 1x16 E2M1 simulation. Only decoding uses E4M3-rounded scales."""
-    if (a.dtype in (torch.bfloat16, torch.float32) and a.numel() % 2048 == 0 and _fast(a)):
+    if (a.dtype in (torch.bfloat16, torch.float32) and a.numel() % 2048 == 0
+            and (_fast(a) or (a.shape[1] % 16 == 0 and _fast(a.T)))):
         from .paired_eden import metis_row16
         return metis_row16(a, _absolute_max(a), sr)
     n = a.size(-1)

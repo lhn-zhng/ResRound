@@ -130,6 +130,23 @@ class Variants(unittest.TestCase):
         self.assertEqual(sum(p.numel() for p in full.parameters()), 4055502272)
 
     @unittest.skipUnless(torch.cuda.is_available(), 'CUDA/Triton regression')
+    def test_metis_transposed_factors(self):
+        for dtype in (torch.bfloat16, torch.float32):
+            for length in (1024, 2560, 4096, 9728, 12288):
+                x = torch.randn(length, 16, device='cuda', dtype=dtype).T
+                x[0].zero_()
+                for sr in (False, True):
+                    def run(flag):
+                        torch.cuda.manual_seed(97)
+                        with patch.dict(os.environ, H200_VARIANT_FAST=flag):
+                            y = variants._metis_qdq(x, sr=sr)
+                        return y, torch.cuda.get_rng_state()
+                    ref, state = run('0')
+                    fast, new_state = run('1')
+                    self.assertTrue(torch.equal(ref, fast))
+                    self.assertTrue(torch.equal(state, new_state))
+
+    @unittest.skipUnless(torch.cuda.is_available(), 'CUDA/Triton regression')
     def test_variant_fast_paths(self):
         for method in ('metis', 'chon'):
             net = Qwen('quartet_ii', config=self.cfg, recompute=5).cuda().bfloat16()
