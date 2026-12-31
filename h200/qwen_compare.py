@@ -37,7 +37,8 @@ def require(ok, what):
         raise ValueError(what)
 
 
-def validate(events):
+def validate(events, steps=100):
+    require(steps in (50, 100), "Expected 50 or 100 steps")
     ref = json.loads((ROOT / "canonical.json").read_text())
     cfg = get(events, "start")
     name = cfg["recipe"]
@@ -60,9 +61,9 @@ def validate(events):
     require(audit["groups"] == [dict(weight_decay=wd, betas=[.9, .95], eps=1.e-8)
                                for wd in (.1, 0.)], "Optimizer groups differ")
     for split in (["train", "valid"] + (["rounding"] if name == "quartet_ii" else [])):
-        for i, sha in enumerate(ref[split], 1):
+        for i, sha in enumerate(ref[split][:steps], 1):
             require(get(events, "batch", i, split)["sha256"] == sha, f"{split} mismatch step {i}")
-    for i in range(1, 101):
+    for i in range(1, steps+1):
         t = get(events, "train", i)
         require(t["tokens"] == i * 786432 and t["lr"] == 3.e-4*(i-1)/1000,
                 f"Schedule mismatch step {i}")
@@ -70,12 +71,15 @@ def validate(events):
         u = get(events, "update", i)
         require((u["sampled_delta_norm"] == 0) == (i == 1), f"Unexpected update at {i}")
         require(u["clip_factor"] == min(1., 1./(t["grad"]+1.e-6)), f"Clip mismatch at {i}")
-    require(get(events, "validation", 100)["samples"] == 1536, "Validation sample count differs")
+    require(get(events, "validation", steps)["samples"] == 1536, "Validation sample count differs")
     require(len(get(events, "probe", 1)["samples"]) == 32, "Incomplete first microbatch probe")
     for i in [1,2,10,50,51,52,99,100]:
+        if i > steps:
+            break
         require(set(get(events, "snapshot", i)["samples"]) ==
                 {"master", "clipped_grad", "delta", "m", "v"}, f"Missing optimizer samples at {i}")
-    require(get(events, "optimizer", 52)["world"] == cfg["world"], "Optimizer shard count")
+    if steps >= 52:
+        require(get(events, "optimizer", 52)["world"] == cfg["world"], "Optimizer shard count")
     return name
 
 
@@ -106,8 +110,8 @@ def stats(a, b):
                 cosine=math.fsum(x*y for x,y in zip(a,b))/(na*nb) if na and nb else None)
 
 
-def compare(ref, current):
-    require(validate(ref) == validate(current), "Recipe mismatch")
+def compare(ref, current, steps=100):
+    require(validate(ref, steps) == validate(current, steps), "Recipe mismatch")
     report = {"config_differences": {}, "sample_errors": {}}
     for kind in ("start", "audit"):
         r, c = get(ref, kind), get(current, kind)
@@ -115,7 +119,7 @@ def compare(ref, current):
             if r[k] != c.get(k):
                 report["config_differences"][k] = [r[k], c.get(k)]
     curves = []
-    for i in range(1, 101):
+    for i in range(1, steps+1):
         r, c = get(ref, "train", i), get(current, "train", i)
         curves.append(dict(step=i, reference=r["loss"], current=c["loss"],
                            signed_loss_pct=100*(c["loss"]/r["loss"]-1),
@@ -125,8 +129,8 @@ def compare(ref, current):
     report["steps"] = curves
     report["mean_abs_loss_pct"] = statistics.mean(abs(x["signed_loss_pct"]) for x in curves)
     report["max_abs_loss_pct"] = max(abs(x["signed_loss_pct"]) for x in curves)
-    report["validation_pct"] = 100*(get(current,"validation",100)["bf16_loss"] /
-                                    get(ref,"validation",100)["bf16_loss"]-1)
+    report["validation_pct"] = 100*(get(current,"validation",steps)["bf16_loss"] /
+                                    get(ref,"validation",steps)["bf16_loss"]-1)
     for (kind, i, _), row in ref.items():
         if kind not in ("probe", "snapshot"):
             continue
@@ -134,16 +138,16 @@ def compare(ref, current):
         for k,v in row["samples"].items():
             report["sample_errors"][f"{kind}/{i}/{k}"] = stats(v, other["samples"][k])
     report["step52_shard_hash_equal"] = (get(ref,"optimizer",52) == get(current,"optimizer",52)
-                                          if get(ref,"start")["world"] == get(current,"start")["world"] else None)
+                                          if steps >= 52 and get(ref,"start")["world"] == get(current,"start")["world"] else None)
     return report
 
 
-def export(events, file):
+def export(events, file, steps=100):
     """Strip local runtime measurements. No training samples or model files are exported."""
-    validate(events)
+    validate(events, steps)
     with Path(file).open("wb") as stream, gzip.GzipFile(fileobj=stream, mode="wb", mtime=0) as gz:
         for (kind, i, _), row in events.items():
-            if i <= 100:
+            if i <= steps:
                 row = {k: v for k,v in row.items() if k not in ("seconds", "tokens_per_second", "peak_bytes")}
                 gz.write((json.dumps(row, separators=(",",":"), allow_nan=False)+"\n").encode())
 
@@ -155,17 +159,21 @@ def main():
     p.add_argument("--reference", type=Path)
     p.add_argument("--export", type=Path)
     p.add_argument("--report", type=Path)
+    p.add_argument("--steps", choices=(50, 100), type=int, default=100)
     a = p.parse_args()
+    if a.replay and a.steps < 100:
+        p.error("Replay requires a full run through step 52")
     events = read(a.run)
-    name = validate(events)
+    name = validate(events, a.steps)
     print("PASS: configuration, initialization, actual batches, schedule and audit coverage", name)
     if a.replay:
         print("Restart", resume_check(events, read(a.replay)))
     if a.export:
-        export(events, a.export)
-    ref = a.reference or ROOT / (name + ".jsonl.gz")
+        export(events, a.export, a.steps)
+    suffix = "-50" if a.steps == 50 else ""
+    ref = a.reference or ROOT / (name + suffix + ".jsonl.gz")
     if ref.is_file() or a.reference:
-        report = compare(read(ref), events)
+        report = compare(read(ref), events, a.steps)
         target = a.report or (a.run if a.run.is_dir() else a.run.parent) / (name + "-comparison.json")
         target.write_text(json.dumps(report, indent=2, allow_nan=False)+"\n")
         print("Numerical review:", {k:v for k,v in report.items() if k not in ("steps","sample_errors")})

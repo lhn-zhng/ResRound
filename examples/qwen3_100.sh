@@ -21,6 +21,7 @@ export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:Tr
 mode=${1:-run}
 case "$mode" in
   run) export RESUME=0 ;;
+  quick) export RESUME=0 STOP_AFTER=50 ;;
   replay)
     export RESUME=1 STOP_AFTER=52
     base="$OUT"
@@ -37,13 +38,13 @@ case "$mode" in
         done
         test -f "$OUT/step-000050/state.json"
     fi ;;
-  *) echo "Expected run or replay" >&2; exit 2 ;;
+  *) echo "Expected run, quick or replay" >&2; exit 2 ;;
 esac
 bash examples/qwen3_qii_4b_40b_h200.sh --reference-100 --init-file "${INIT_FILE:-$DATA_ROOT/qwen3-4b-step0.pt}"
 if (( NODE_RANK == 0 && ${DRY_RUN:-0} == 0 )); then
     if [[ "$mode" == replay ]]; then
         "${PYTHON:-python}" -m h200.qwen_compare "$base" --replay "$OUT"
     else
-        "${PYTHON:-python}" -m h200.qwen_compare "$OUT"
+        "${PYTHON:-python}" -m h200.qwen_compare "$OUT" --steps "$STOP_AFTER"
     fi
 fi

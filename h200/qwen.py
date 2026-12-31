@@ -296,7 +296,7 @@ def run(a):
                    seconds=elapsed, tokens_per_second=batch*cfg.length/elapsed, peak_bytes=int(peak))
             if not a.benchmark:
                 if step in EVAL or step == end:
-                    score = evaluate(net, valid, batch, a.micro, world, rank, device, audit if step == 100 else None)
+                    score = evaluate(net, valid, batch, a.micro, world, rank, device, audit if step in (50, 100) else None)
                     record("validation", step=step, bf16_loss=score, samples=batch*(8 if valid else 1))
                 if step % a.save_every == 0 or step == end:
                     save(out, opt, signature, step, rank, a.keep_last)
