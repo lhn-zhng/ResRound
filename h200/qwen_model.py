@@ -42,6 +42,12 @@ class Projection(nn.Linear):
         self.recipe = "quartet_ii_46" if recipe == "quartet_ii" else recipe
 
     def forward(self, x):
+        if self.recipe == "metis":
+            from .recipes.qii_variants import metis
+            return metis(x, self)
+        if self.training and self.recipe == "chon":
+            from .recipes.qii_variants import chon
+            return chon(x, self.weight, self.v_layout)
         if not self.training or self.recipe == "bf16":
             return F.linear(x, self.weight)
         return linear(x, self.weight, None, self.recipe, None)
@@ -111,7 +117,7 @@ class Qwen(nn.Module):
         cos, sin = self.cos[:tokens.size(1)], self.sin[:tokens.size(1)]
         for i, layer in enumerate(self.layers):
             if self.training and i < self.recompute:
-                x = checkpoint(layer, x, cos, sin, use_reentrant=False, preserve_rng_state=False)
+                x = checkpoint(layer, x, cos, sin, use_reentrant=False, preserve_rng_state=bool(getattr(self, 'variant', '')))
             else:
                 x = layer(x, cos, sin)
         x = norm(x, self.final)

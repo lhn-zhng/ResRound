@@ -48,6 +48,12 @@ class Projection(nn.Module):
             self.impl = nn.Linear(inputs, outputs, bias=bias)
 
     def forward(self, x):
+        if self.recipe == "metis" or (self.training and self.recipe == "chon"):
+            from .recipes.qii_variants import chon, metis
+            with torch.autocast(x.device.type, enabled=False):
+                y = (metis(x, self.impl) if self.recipe == "metis" else
+                     chon(x.bfloat16(), self.impl.weight.bfloat16(), self.v_layout))
+                return y if self.impl.bias is None else y + self.impl.bias.to(y.dtype)
         if not self.training:
             return F.linear(x, self.impl.weight, self.impl.bias)
         if self.recipe == "bf16":

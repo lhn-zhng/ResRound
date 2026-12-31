@@ -22,7 +22,8 @@ from .recipes.weight_cache import weight_cache
 def arguments():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model", choices=CONFIGS, required=True)
-    p.add_argument("--recipe", choices=RECIPES, required=True)
+    p.add_argument("--recipe", choices=[*RECIPES, "qii"], required=True)
+    p.add_argument("--qii-variant", choices=("chon", "metis"))
     p.add_argument("--out", type=Path, required=True)
     data = p.add_mutually_exclusive_group(required=True)
     data.add_argument("--data", type=Path, help="directory containing train.bin and val.bin")
@@ -54,7 +55,14 @@ def arguments():
                         help="checkpoint the first N transformer blocks (default: all)")
     p.add_argument("--recompute-attention-layers", type=int,
                    help="recompute attention in the first N of the checkpointed blocks (default: all)")
-    return p.parse_args()
+    args = p.parse_args()
+    if args.recipe == "qii":
+        args.recipe = "quartet_ii"
+    if args.qii_variant and args.recipe != "quartet_ii":
+        p.error("--qii-variant requires --recipe qii or quartet_ii")
+    if args.qii_variant and (args.weight_cache_mib or args.replay_output_cache_mib or args.replay_qkv_cache_mib):
+        p.error("Disable QII weight and projection caches for these variants")
+    return args
 
 def token_loss(logits, labels):
     return F.cross_entropy(logits.flatten(0, 1).float(), labels.flatten())
@@ -246,7 +254,7 @@ def run():
     # Build on the assigned GPU so eight workers do not materialize eight
     # full FP32 models in node RAM during initialization.
     with torch.device(device):
-        net = LanguageModel(cfg, args.recipe, not args.no_recompute,
+        net = LanguageModel(cfg, "bf16" if args.qii_variant else args.recipe, not args.no_recompute,
                             recompute_layers=args.recompute_layers,
                             recompute_attention_layers=args.recompute_attention_layers,
                             replay_output_cache_mib=args.replay_output_cache_mib,
@@ -256,6 +264,10 @@ def run():
             raise ValueError("--init-hf is for the matching Llama-2 7B architecture")
         from .hf_weights import initialize
         initialize(net, args.init_hf)
+    if args.qii_variant:
+        from .recipes.qii_variants import install
+        signature.update(qii_variant=args.qii_variant, variant_version=1)
+        install(net, args.qii_variant, split=not args.resume and rank == 0)
     restored = None
     start = 0
     if args.resume:

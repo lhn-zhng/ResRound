@@ -74,10 +74,14 @@ class Audit:
         self.probes, self.handles = {}, []
 
         c = net.config
-        qii = sig["recipe"] == "quartet_ii"
+        variant = sig.get("qii_variant")
+        qii = sig["recipe"] == "quartet_ii" and not variant
         projections = [p for p in net.modules() if isinstance(p, Projection)]
-        expected = "quartet_ii_46" if qii else "bf16"
-        if len(projections) != 4*c.layers or any(p.recipe != expected for p in projections):
+        expected = variant or ("quartet_ii_46" if qii else "bf16")
+        plans = [expected] * (4 * c.layers)
+        if variant == "chon":
+            plans[-16:] = ["bf16"] * 16
+        if [p.recipe for p in projections] != plans:
             raise RuntimeError("Incorrect Qwen projection recipe or coverage")
         groups = [{k: g[k] for k in ("weight_decay", "betas", "eps")} for g in opt.opt.param_groups]
         self.ref = None
@@ -86,7 +90,8 @@ class Audit:
             if (sig["data"] != [self.ref["train_id"], self.ref["valid_id"]]
                     or sig["batch"] != 192 or sig["micro"] != 3 or sig["steps"] != 50863
                     or sig["seed"] != 42 or c.length != 4096
-                    or sum(p.numel() for p in net.parameters()) != 4022468096
+                    or sum(p.numel() for k, p in net.named_parameters()
+                           if not k.endswith((".u", ".s", ".vt"))) != 4022468096
                     or sig["accel"] != "1" or groups != [
                         dict(weight_decay=wd, betas=(.9, .95), eps=1e-8) for wd in (.1, 0.)]):
                 raise ValueError("Qwen100 expects original indexed data, MBS 3, GBS 192 and reference optimizer")
@@ -100,9 +105,10 @@ class Audit:
             if len(set(copies)) != 1:
                 raise RuntimeError("Initial parameters differ across replicas")
         if rank == 0:
-            if self.ref and not start and sha != self.ref["init"]:
+            if self.ref and not start and variant != "metis" and sha != self.ref["init"]:
                 raise RuntimeError("Step-zero parameter mismatch")
             self.record("audit", version=1, step=start, sha256=sha, replicas=world,
+                        **({"source_sha256": self.ref["init"]} if variant and self.ref and not start else {}),
                         embedding_tied=True, groups=groups, clip=1., rope_base=1_000_000,
                         projections=len(projections), grid=expected, numpy=np.__version__,
                         cuda=torch.version.cuda, nccl=list(torch.cuda.nccl.version()) if self.device.type == "cuda" else [],

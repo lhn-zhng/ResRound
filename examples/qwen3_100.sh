@@ -4,7 +4,18 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${OUT:?Set a new shared output directory for this recipe}"
 : "${DATA_ROOT:?Set the indexed Qwen3-4B 40B data directory}"
-export RECIPE=${RECIPE:-bf16}
+mode=run
+if (( $# )) && [[ "$1" != -* ]]; then mode=$1; shift; fi
+if (( $# )); then
+    [[ "$1" == --qii-variant && $# == 2 && -n "${2:-}" && -z "${QII_VARIANT:-}" ]] ||
+        { echo "Use [quick|run|replay] [--qii-variant chon|metis]" >&2; exit 2; }
+    export QII_VARIANT="$2"
+fi
+export RECIPE=${RECIPE:-${recipe:-bf16}}
+[[ "$RECIPE" != qii ]] || export RECIPE=quartet_ii
+if [[ -n "${QII_VARIANT:-}" ]]; then
+    export RECOMPUTE=${RECOMPUTE:-36}
+fi
 [[ "$RECIPE" == bf16 || "$RECIPE" == quartet_ii ]] || exit 2
 if (( ${NNODES:-1} > 1 )) && [[ -z "${NODE_RANK:-${SLURM_NODEID:-}}" ]]; then
     echo "Missing NODE_RANK" >&2; exit 2
@@ -18,7 +29,6 @@ export MICRO_BATCH=3 RECOMPUTE=${RECOMPUTE:-20} ATTENTION=sdpa
 export SAVE_INTERVAL=50 KEEP_LAST=2 STOP_AFTER=100 BENCHMARK=0 TUNE=0 SYNTHETIC=0
 export H200_ACCEL=1 OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}
 export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
-mode=${1:-run}
 case "$mode" in
   run) export RESUME=0 ;;
   quick) export RESUME=0 STOP_AFTER=50 ;;

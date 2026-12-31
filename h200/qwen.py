@@ -33,7 +33,9 @@ def lr_at(completed):
 
 def arguments():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--recipe", choices=("bf16", "quartet_ii"), required=True)
+    p.add_argument("--recipe", choices=("bf16", "quartet_ii", "qii"), required=True)
+    p.add_argument("--qii-variant", choices=("chon", "metis"),
+                   help="Select an alternative Qwen training method under --recipe qii")
     p.add_argument("--out", type=Path, required=True)
     data = p.add_mutually_exclusive_group(required=True)
     data.add_argument("--data", type=Path, help="Root with data, train_cache, val_cache")
@@ -55,7 +57,14 @@ def arguments():
     p.add_argument("--reference-100", action="store_true",
                    help="Portable step-zero initialization and audits of the first 100 real updates")
     p.add_argument("--smoke-cpu", action="store_true", help="Tiny synthetic model for CI, no 4B metrics")
-    return p.parse_args()
+    a = p.parse_args()
+    if a.recipe == "qii":
+        a.recipe = "quartet_ii"
+    if a.qii_variant and a.recipe != "quartet_ii":
+        p.error("--qii-variant requires --recipe qii or quartet_ii")
+    if a.qii_variant and (a.separate_eden or a.standard_qdq):
+        p.error("QII kernel toggles do not apply to CHON or Metis")
+    return a
 
 
 def barrier():
@@ -141,7 +150,8 @@ def run(a):
     if a.smoke_cpu:
         if not a.synthetic or a.stop_after > 10 or a.benchmark:
             raise ValueError("CPU CI requires --synthetic --stop-after 1..10, no benchmarking")
-        cfg, batch, device = Config(2, 128, 256, 4, 2, 32, 512, 32), 4, torch.device("cpu")
+        layers = 5 if getattr(a, "qii_variant", None) == "chon" else 2
+        cfg, batch, device = Config(layers, 128, 256, 4, 2, 32, 512, 32), 4, torch.device("cpu")
     else:
         cfg, batch, device = Config(), BATCH, torch.device("cuda", local)
         if a.synthetic and not a.benchmark:
@@ -173,7 +183,12 @@ def run(a):
                      steps=STEPS, standard_qdq=a.standard_qdq, separate_eden=a.separate_eden, overlap=not a.no_overlap,
                      data=[train.signature, valid.signature] if train else "synthetic",
                      accel=os.getenv("H200_ACCEL", "auto"), cache=not a.no_cache)
-    if a.recipe == "quartet_ii":
+    variant = getattr(a, "qii_variant", None)
+    qii = a.recipe == "quartet_ii" and not variant
+    if variant:
+        signature.update(qii_variant=variant, variant_version=1, cache=False,
+                         forward_grid="hcp-9.09-last4-v" if variant == "chon" else "spectral-1.5-sr")
+    if qii:
         signature["forward_grid"] = "1x16-4/6-XW"
     if a.reference_100:
         signature.update(init="megatron-tp2-step0-v1", rng_layout="global-micro-v1")
@@ -208,6 +223,13 @@ def run(a):
     if a.reference_100 and not a.resume and rank == 0:
         from .qwen_audit import initialize
         initialize(net, a.init_file or a.data / "qwen3-4b-step0.pt")
+    if variant:
+        from .recipes.qii_variants import install
+        if a.reference_100 and not a.resume and rank == 0:
+            from .qwen_audit import DIRECTORY, fingerprint
+            if fingerprint(net) != json.loads((DIRECTORY / "canonical.json").read_text())["init"]:
+                raise ValueError("Invalid source weights before variant initialization")
+        install(net, variant, split=not a.resume and rank == 0)
     opt = ShardedAdam(net, world, rank, overlap=not a.no_overlap)
     if a.resume:
         shard = checkpoints[-1].parent / f"rank-{rank}.pt"
@@ -229,14 +251,14 @@ def run(a):
         from .qwen_audit import Audit
         audit = Audit(net, opt, signature, record, start, rank, world)
     times = []
-    cache = 8192 if a.recipe == "quartet_ii" and not a.no_cache and (accum > 1 or a.recompute) else 0
+    cache = 8192 if qii and not a.no_cache and (accum > 1 or a.recompute) else 0
     with ThreadPoolExecutor(1) as pool:
         count = accum * cfg.layers * 4
 
         def prepare(i):
             block = inputs(train, cfg, i, rank, world, a.micro, batch, a.synthetic)
             signs = keys = None
-            if a.recipe == "quartet_ii":
+            if qii:
                 if a.reference_100:
                     keys = list(core.global_keys(i, rank, world, accum, cfg.layers * 4))
                 signs = core.sign_batch(i * count, count, rank, pin=device.type == "cuda", keys=keys)
@@ -263,6 +285,13 @@ def run(a):
             opt.begin()
             with weight_cache(cache), bank:
                 for i, block in enumerate(rows.split(a.micro)):
+                    if variant:
+                        # Global microbatch identity survives changes in DP width and restart.
+                        key = 42 + ((step - 1) * accum + i) * world + rank
+                        if device.type == "cuda":
+                            torch.cuda.manual_seed(key)
+                        else:
+                            torch.manual_seed(key)
                     if audit:
                         audit.capture = (step == 1 and i == 0 and rank == 0)
                     loss = net(block[:, :-1], block[:, 1:])
@@ -270,7 +299,7 @@ def run(a):
                     if audit and audit.capture:
                         audit.finish_probe(loss, accum)
                     total += loss.detach()
-            if a.recipe == "quartet_ii" and core._rounding_counter != step * accum * cfg.layers * 4:
+            if qii and core._rounding_counter != step * accum * cfg.layers * 4:
                 raise RuntimeError("Unexpected number of Quartet II backward calls")
             lr = lr_at(step-1)
             if audit and step <= 100:

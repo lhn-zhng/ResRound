@@ -13,14 +13,34 @@ fi
 NODE_RANK=${NODE_RANK:-0}
 MASTER_ADDR=${MASTER_ADDR:-127.0.0.1}
 MASTER_PORT=${MASTER_PORT:-29571}
-RECIPE=${RECIPE:-bf16}
+RECIPE=${RECIPE:-${recipe:-bf16}}
+[[ "$RECIPE" != qii ]] || RECIPE=quartet_ii
+QII_VARIANT=${QII_VARIANT:-}
+extra=()
+while (( $# )); do
+    case "$1" in
+        --qii-variant)
+            [[ -n "${2:-}" && -z "$QII_VARIANT" ]] || { echo "Expected a single QII variant" >&2; exit 2; }
+            QII_VARIANT=$2; shift 2 ;;
+        --qii-variant=*)
+            [[ -n "${1#*=}" && -z "$QII_VARIANT" ]] || exit 2
+            QII_VARIANT=${1#*=}; shift ;;
+        *) extra+=("$1"); shift ;;
+    esac
+done
+set -- ${extra[@]+"${extra[@]}"}
+if [[ -n "$QII_VARIANT" ]]; then
+    [[ "$RECIPE" == quartet_ii && ( "$QII_VARIANT" == chon || "$QII_VARIANT" == metis ) ]] ||
+        { echo "Set RECIPE=qii and QII_VARIANT=chon or metis" >&2; exit 2; }
+    RECOMPUTE=${RECOMPUTE:-36}
+fi
 TUNE=${TUNE:-0}
 SYNTHETIC=${SYNTHETIC:-0}
 DRY_RUN=${DRY_RUN:-0}
 RESUME=${RESUME:-0}
 BENCHMARK=${BENCHMARK:-0}
 DATA_ROOT=${DATA_ROOT:-/workspace/respair_qwen3_4b_refinedweb_40b_20261217}
-OUT=${OUT:-$PWD/runs/qwen3-4b-$RECIPE}
+OUT=${OUT:-$PWD/runs/qwen3-4b-$RECIPE${QII_VARIANT:+-$QII_VARIANT}}
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}
 export H200_ACCEL=${H200_ACCEL:-1}
 export PYTHONUNBUFFERED=1
@@ -55,6 +75,9 @@ launch() {
         --recompute "$recompute" "${data[@]}" --stop-after "${STOP_AFTER:-50863}"
         --save-every "${SAVE_INTERVAL:-500}" --keep-last "${KEEP_LAST:-2}"
         --benchmark "$BENCHMARK" --warmup "${WARMUP:-5}" "$@")
+    if [[ "$recipe" == quartet_ii && -n "$QII_VARIANT" ]]; then
+        cmd+=(--qii-variant "$QII_VARIANT")
+    fi
     (( RESUME == 0 )) || cmd+=(--resume)
     run_index=$((run_index+1))
     echo "world=$world micro=$micro accumulation=$((192/(world*micro))) global=192"
@@ -67,9 +90,13 @@ if (( ! TUNE )); then
     exit
 fi
 # All hosts execute the same ordered candidates. A failed trial stops the sweep.
+if [[ -n "$QII_VARIANT" ]]; then
+    TUNE_RECIPES=quartet_ii
+    RECOMPUTES=${RECOMPUTES:-36}
+fi
 for recipe in ${TUNE_RECIPES:-bf16 quartet_ii}; do
     variants=fast
-    [[ "$recipe" == bf16 ]] || variants="${EDEN_VARIANTS:-fast separate}"
+    [[ "$recipe" == bf16 || -n "$QII_VARIANT" ]] || variants="${EDEN_VARIANTS:-fast separate}"
     for attn in ${ATTENTIONS:-sdpa}; do
         for rc in ${RECOMPUTES:-0}; do
             for m in ${MICROS:-1 2 3}; do

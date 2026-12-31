@@ -22,7 +22,7 @@ def summarize(root):
             raise ValueError(f"Mixed jobs or incomplete window in {path}")
         if not math.isfinite(b["window_tokens_s"]) or b["window_tokens_s"] <= 0:
             raise ValueError(f"Invalid throughput in {path}")
-        found.setdefault(a["recipe"], []).append((a, b, path.parent.name))
+        found.setdefault(a.get("qii_variant", a["recipe"]), []).append((a, b, path.parent.name))
     if not found:
         raise ValueError("No completed benchmark runs")
     best = {}
@@ -37,7 +37,8 @@ def summarize(root):
         opts = {"--separate-eden": a["separate_eden"], "--standard-qdq": a["standard_qdq"],
                 "--no-overlap": not a["overlap"], "--no-cache": not a["cache"]}
         flags = " ".join(name for name, used in opts.items() if used)
-        print(f"Best measured  RECIPE={recipe} MICRO_BATCH={a['micro']} ATTENTION={a['attention']}"
+        launch = "qii QII_VARIANT=" + recipe if a.get("qii_variant") else recipe
+        print(f"Best measured  RECIPE={launch} MICRO_BATCH={a['micro']} ATTENTION={a['attention']}"
               f" RECOMPUTE={a['recompute']} bash examples/qwen3_qii_4b_40b_h200.sh {flags}")
     if {"bf16", "quartet_ii"} <= best.keys():
         print(f"Best Quartet II / best BF16   {best['quartet_ii']/best['bf16']:.4f}x")

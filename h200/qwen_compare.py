@@ -48,14 +48,27 @@ def validate(events, steps=100):
                   rng_layout="global-micro-v1", accel="1",
                   architecture=dict(layers=36, width=2560, ff=9728, heads=32, groups=8,
                                     dim=128, vocab=151936, length=4096))
+    variant = cfg.get("qii_variant")
+    if variant is not None:
+        require(name == "quartet_ii" and variant in ("metis", "chon"), "Invalid QII variant")
+        name = variant
+        target.update(variant_version=1, cache=False,
+                      forward_grid="hcp-9.09-last4-v" if name == "chon" else "spectral-1.5-sr")
+        if name == "metis":
+            target["parameters"] += 36 * sum((a + b + 38) * 38 for a, b in
+                                              [(6144,2560),(2560,4096),(19456,2560),(2560,9728)])
     if name == "quartet_ii":
         target["forward_grid"] = "1x16-4/6-XW"
     for k, v in target.items():
         require(cfg.get(k) == v, f"Config mismatch {k}: expected {v}, got {cfg.get(k)}")
     require(cfg["world"] > 0 and 64 % cfg["world"] == 0, "Invalid world size")
     audit = get(events, "audit")
-    require(audit["replicas"] == cfg["world"] and audit["sha256"] == ref["init"], "Initial parameters differ")
-    require(audit["grid"] == ("bf16" if name == "bf16" else "quartet_ii_46")
+    require(audit["replicas"] == cfg["world"], "Incomplete replica audit")
+    if variant:
+        require(audit["source_sha256"] == ref["init"], "Original weights differ")
+    if name != "metis":
+        require(audit["sha256"] == ref["init"], "Initial parameters differ")
+    require(audit["grid"] == (variant or ("bf16" if name == "bf16" else "quartet_ii_46"))
             and audit["projections"] == 144 and audit["embedding_tied"]
             and audit["clip"] == 1. and audit["rope_base"] == 1_000_000, "Model or grid mismatch")
     require(audit["groups"] == [dict(weight_decay=wd, betas=[.9, .95], eps=1.e-8)
@@ -89,7 +102,7 @@ def resume_check(full, replay):
         if k != "step":
             require(a[k] == b[k], f"Restart config mismatch {k}")
     for i in (51, 52):
-        for split in ["train"] + (["rounding"] if a["recipe"] == "quartet_ii" else []):
+        for split in ["train"] + (["rounding"] if a["recipe"] == "quartet_ii" and not a.get("qii_variant") else []):
             require(get(full, "batch", i, split) == get(replay, "batch", i, split), f"Restart {split} {i}")
         for k in ("loss", "grad", "lr", "tokens"):
             require(get(full, "train", i)[k] == get(replay, "train", i)[k], f"Restart {k} {i}")
