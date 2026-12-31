@@ -39,7 +39,7 @@ case "$mode" in
     fi ;;
   *) echo "Expected run or replay" >&2; exit 2 ;;
 esac
-bash examples/qwen3_qii_4b_40b_h200.sh --reference-100
+bash examples/qwen3_qii_4b_40b_h200.sh --reference-100 --init-file "${INIT_FILE:-$DATA_ROOT/qwen3-4b-step0.pt}"
 if (( NODE_RANK == 0 && ${DRY_RUN:-0} == 0 )); then
     if [[ "$mode" == replay ]]; then
         "${PYTHON:-python}" -m h200.qwen_compare "$base" --replay "$OUT"

@@ -43,7 +43,7 @@ def validate(events):
     name = cfg["recipe"]
     require(name in ("bf16", "quartet_ii"), "Unexpected recipe")
     target = dict(parameters=4022468096, batch=192, micro=3, steps=50863, seed=42,
-                  data=[ref["train_id"], ref["valid_id"]], benchmark=0, init="pcg64-normal-v1",
+                  data=[ref["train_id"], ref["valid_id"]], benchmark=0, init="megatron-tp2-step0-v1",
                   rng_layout="global-micro-v1", accel="1",
                   architecture=dict(layers=36, width=2560, ff=9728, heads=32, groups=8,
                                     dim=128, vocab=151936, length=4096))
@@ -53,7 +53,7 @@ def validate(events):
         require(cfg.get(k) == v, f"Config mismatch {k}: expected {v}, got {cfg.get(k)}")
     require(cfg["world"] > 0 and 64 % cfg["world"] == 0, "Invalid world size")
     audit = get(events, "audit")
-    require(audit["sha256"] == ref["init"], "Initial parameters differ")
+    require(audit["replicas"] == cfg["world"] and audit["sha256"] == ref["init"], "Initial parameters differ")
     require(audit["grid"] == ("bf16" if name == "bf16" else "quartet_ii_46")
             and audit["projections"] == 144 and audit["embedding_tied"]
             and audit["clip"] == 1. and audit["rope_base"] == 1_000_000, "Model or grid mismatch")

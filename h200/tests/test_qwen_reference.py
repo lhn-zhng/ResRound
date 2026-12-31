@@ -1,4 +1,6 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import torch
@@ -8,6 +10,7 @@ from h200.qwen_audit import digest_batch, fingerprint, global_digest, initialize
 from h200.qwen_compare import stats
 from h200.qwen_model import Config, Qwen, Projection
 from h200.recipes import core
+from h200.qwen_tp2 import merge
 
 
 class Windows:
@@ -37,8 +40,43 @@ class Reference(unittest.TestCase):
     def test_initialization(self):
         cfg = Config(2, 128, 256, 4, 2, 32, 512, 32)
         nets = [Qwen(arm, config=cfg).bfloat16() for arm in ("bf16", "quartet_ii")]
-        for net in nets:
-            initialize(net)
+        ref = dict(nets[0].named_parameters())
+        tp = [{}, {}]
+        for key, v in ref.items():
+            if key == 'final':
+                name, axis = 'decoder.final_layernorm.weight', None
+            elif key == 'embedding.weight':
+                name, axis = 'embedding.word_embeddings.weight', 0
+            else:
+                _, i, suffix = key.split('.', 2)
+                field, axis = {
+                    'in_norm': ('self_attention.linear_qkv.layer_norm_weight', None),
+                    'q_norm': ('self_attention.q_layernorm.weight', None),
+                    'k_norm': ('self_attention.k_layernorm.weight', None),
+                    'qkv.weight': ('self_attention.linear_qkv.weight', 0),
+                    'proj.weight': ('self_attention.linear_proj.weight', 1),
+                    'post_norm': ('mlp.linear_fc1.layer_norm_weight', None),
+                    'fc1.weight': ('mlp.linear_fc1.weight', 'pair'),
+                    'fc2.weight': ('mlp.linear_fc2.weight', 1),
+                }[suffix]
+                name = f'decoder.layers.{i}.{field}'
+            if axis == 'pair':
+                g0, g1, u0, u1 = v.chunk(4)
+                chunks = (torch.cat((g0, u0)), torch.cat((g1, u1)))
+            else:
+                chunks = (v, v) if axis is None else v.chunk(2, dim=axis)
+            for shard, piece in zip(tp, chunks):
+                shard['module.module.' + name] = piece.detach().clone()
+        merged = merge(tp, cfg.layers)
+        for key in ref:
+            self.assertTrue(torch.equal(merged[key], ref[key]))
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'init.pt'
+            torch.save(merged, path)
+            initialize(nets[1], path)
+        tp[1]['module.module.decoder.final_layernorm.weight'].zero_()
+        with self.assertRaises(ValueError):
+            merge(tp, cfg.layers)
         self.assertEqual(fingerprint(nets[0]), fingerprint(nets[1]))
         with torch.no_grad():
             nets[0].final[0] *= 2

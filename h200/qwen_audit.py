@@ -1,7 +1,6 @@
 """Qwen3-4B portable initialization and audits for the actual training loop."""
 import hashlib
 import json
-import math
 from pathlib import Path
 
 import numpy as np
@@ -15,23 +14,22 @@ SNAPSHOTS = {1, 2, 10, 50, 51, 52, 99, 100}
 
 
 @torch.no_grad()
-def initialize(net):
-    """Generate the same initial BF16 tensors on rank zero regardless of SM count.
+def initialize(net, path):
+    """Rank zero imports the unsharded, signed-off step-zero BF16 weights.
 
-    The sharded optimizer broadcasts these tensors before creating FP32 masters.
-    No model checkpoint or samples need to be transferred to reproduce the run.
+    The sharded optimizer broadcasts them before creating the FP32 masters.
     """
-    rng = np.random.Generator(np.random.PCG64(42))
-    for name, p in net.named_parameters():
-        if p.ndim == 1:
-            p.fill_(1)
-            continue
-        scale = .02 / math.sqrt(2 * net.config.layers) if name.endswith(
-            ("proj.weight", "fc2.weight")) else .02
-        for view in p.view(-1).split(1 << 23):
-            values = rng.standard_normal(view.numel(), dtype=np.float32)
-            values *= np.float32(scale)
-            view.copy_(torch.from_numpy(values).bfloat16())
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing Megatron TP2 initial weights: {path}")
+    saved = torch.load(path, mmap=True, weights_only=True, map_location="cpu")
+    params = dict(net.named_parameters())
+    if set(saved) != set(params):
+        raise ValueError("Unexpected names in the TP2 initialization")
+    for name, p in params.items():
+        value = saved[name]
+        if value.shape != p.shape or value.dtype != torch.bfloat16:
+            raise ValueError(f"Invalid shape or dtype for {name}")
+        p.copy_(value)
 
 
 def fingerprint(net):
@@ -95,11 +93,16 @@ class Audit:
             if qii and not start and rank == 0:
                 from .tests.qwen46_fixture import run
                 run()
+        sha = fingerprint(net)
+        if world > 1:
+            copies = [None] * world
+            dist.all_gather_object(copies, sha)
+            if len(set(copies)) != 1:
+                raise RuntimeError("Initial parameters differ across replicas")
         if rank == 0:
-            sha = fingerprint(net)
             if self.ref and not start and sha != self.ref["init"]:
                 raise RuntimeError("Step-zero parameter mismatch")
-            self.record("audit", version=1, step=start, sha256=sha,
+            self.record("audit", version=1, step=start, sha256=sha, replicas=world,
                         embedding_tied=True, groups=groups, clip=1., rope_base=1_000_000,
                         projections=len(projections), grid=expected, numpy=np.__version__,
                         cuda=torch.version.cuda, nccl=list(torch.cuda.nccl.version()) if self.device.type == "cuda" else [],

@@ -51,6 +51,7 @@ def arguments():
     p.add_argument("--separate-eden", action="store_true")
     p.add_argument("--standard-qdq", action="store_true")
     p.add_argument("--no-cache", action="store_true")
+    p.add_argument("--init-file", type=Path, help="Converted Megatron TP2 step-zero BF16 state dict")
     p.add_argument("--reference-100", action="store_true",
                    help="Portable step-zero initialization and audits of the first 100 real updates")
     p.add_argument("--smoke-cpu", action="store_true", help="Tiny synthetic model for CI, no 4B metrics")
@@ -130,6 +131,13 @@ def evaluate(net, data, batch, micro, world, rank, device, audit=None):
 def run(a):
     world, rank, local = [int(os.getenv(k, v)) for k, v in
                           (("WORLD_SIZE", "1"), ("RANK", "0"), ("LOCAL_RANK", "0"))]
+    if a.reference_100:
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+        torch.use_deterministic_algorithms(True)
+    if a.init_file and not a.reference_100:
+        raise ValueError("--init-file requires --reference-100")
+    if a.reference_100 and (a.synthetic or a.benchmark or a.smoke_cpu or a.micro != 3):
+        raise ValueError("Use real Qwen training data and MBS 3 for --reference-100")
     if a.smoke_cpu:
         if not a.synthetic or a.stop_after > 10 or a.benchmark:
             raise ValueError("CPU CI requires --synthetic --stop-after 1..10, no benchmarking")
@@ -168,7 +176,7 @@ def run(a):
     if a.recipe == "quartet_ii":
         signature["forward_grid"] = "1x16-4/6-XW"
     if a.reference_100:
-        signature.update(init="pcg64-normal-v1", rng_layout="global-micro-v1")
+        signature.update(init="megatron-tp2-step0-v1", rng_layout="global-micro-v1")
     out = a.out
     out.mkdir(parents=True, exist_ok=True)
     if rank == 0:
@@ -199,7 +207,7 @@ def run(a):
             param.data = param.data.bfloat16()
     if a.reference_100 and not a.resume and rank == 0:
         from .qwen_audit import initialize
-        initialize(net)
+        initialize(net, a.init_file or a.data / "qwen3-4b-step0.pt")
     opt = ShardedAdam(net, world, rank, overlap=not a.no_overlap)
     if a.resume:
         shard = checkpoints[-1].parent / f"rank-{rank}.pt"
