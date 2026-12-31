@@ -1,0 +1,220 @@
+{
+  "initial": [
+    {
+      "rank": 0,
+      "tp": 0,
+      "sampled": [
+        290,
+        2011332096,
+        "604912cb6095e4ea23ab94738b099b141acb07cd92a4b7a05dc91a51f10264c5"
+      ],
+      "regenerated": [
+        290,
+        2011332096,
+        "604912cb6095e4ea23ab94738b099b141acb07cd92a4b7a05dc91a51f10264c5"
+      ],
+      "reconstructed_tensors_sha256": "3c7ae547d8597b647242e87f38092d8e44fbee322860ceeb6cd52961fe1de453",
+      "matches": {
+        "weights": true,
+        "master": true,
+        "adam_m": true,
+        "adam_v": true,
+        "optimizer_step": true,
+        "scheduler": true,
+        "cpu_rng": true,
+        "cuda_rng": true,
+        "tp_rng": true
+      }
+    },
+    {
+      "rank": 1,
+      "tp": 1,
+      "sampled": [
+        290,
+        2011332096,
+        "e82a211e6783ca3af5231d1b5dba23259effa3b196f3d0ea2af22f9e5ce6ed50"
+      ],
+      "regenerated": [
+        290,
+        2011332096,
+        "e82a211e6783ca3af5231d1b5dba23259effa3b196f3d0ea2af22f9e5ce6ed50"
+      ],
+      "reconstructed_tensors_sha256": "23f99590c791281fa65241dc10f662978351d630eb41236f3ce050504d08e8bd",
+      "matches": {
+        "weights": true,
+        "master": true,
+        "adam_m": true,
+        "adam_v": true,
+        "optimizer_step": true,
+        "scheduler": true,
+        "cpu_rng": true,
+        "cuda_rng": true,
+        "tp_rng": true
+      }
+    },
+    {
+      "rank": 2,
+      "tp": 0,
+      "sampled": [
+        290,
+        2011332096,
+        "604912cb6095e4ea23ab94738b099b141acb07cd92a4b7a05dc91a51f10264c5"
+      ],
+      "regenerated": [
+        290,
+        2011332096,
+        "604912cb6095e4ea23ab94738b099b141acb07cd92a4b7a05dc91a51f10264c5"
+      ],
+      "reconstructed_tensors_sha256": "3c7ae547d8597b647242e87f38092d8e44fbee322860ceeb6cd52961fe1de453",
+      "matches": {
+        "weights": true,
+        "master": true,
+        "adam_m": true,
+        "adam_v": true,
+        "optimizer_step": true,
+        "scheduler": true,
+        "cpu_rng": true,
+        "cuda_rng": true,
+        "tp_rng": true
+      }
+    },
+    {
+      "rank": 3,
+      "tp": 1,
+      "sampled": [
+        290,
+        2011332096,
+        "e82a211e6783ca3af5231d1b5dba23259effa3b196f3d0ea2af22f9e5ce6ed50"
+      ],
+      "regenerated": [
+        290,
+        2011332096,
+        "e82a211e6783ca3af5231d1b5dba23259effa3b196f3d0ea2af22f9e5ce6ed50"
+      ],
+      "reconstructed_tensors_sha256": "23f99590c791281fa65241dc10f662978351d630eb41236f3ce050504d08e8bd",
+      "matches": {
+        "weights": true,
+        "master": true,
+        "adam_m": true,
+        "adam_v": true,
+        "optimizer_step": true,
+        "scheduler": true,
+        "cpu_rng": true,
+        "cuda_rng": true,
+        "tp_rng": true
+      }
+    },
+    {
+      "rank": 4,
+      "tp": 0,
+      "sampled": [
+        290,
+        2011332096,
+        "604912cb6095e4ea23ab94738b099b141acb07cd92a4b7a05dc91a51f10264c5"
+      ],
+      "regenerated": [
+        290,
+        2011332096,
+        "604912cb6095e4ea23ab94738b099b141acb07cd92a4b7a05dc91a51f10264c5"
+      ],
+      "reconstructed_tensors_sha256": "3c7ae547d8597b647242e87f38092d8e44fbee322860ceeb6cd52961fe1de453",
+      "matches": {
+        "weights": true,
+        "master": true,
+        "adam_m": true,
+        "adam_v": true,
+        "optimizer_step": true,
+        "scheduler": true,
+        "cpu_rng": true,
+        "cuda_rng": true,
+        "tp_rng": true
+      }
+    },
+    {
+      "rank": 5,
+      "tp": 1,
+      "sampled": [
+        290,
+        2011332096,
+        "e82a211e6783ca3af5231d1b5dba23259effa3b196f3d0ea2af22f9e5ce6ed50"
+      ],
+      "regenerated": [
+        290,
+        2011332096,
+        "e82a211e6783ca3af5231d1b5dba23259effa3b196f3d0ea2af22f9e5ce6ed50"
+      ],
+      "reconstructed_tensors_sha256": "23f99590c791281fa65241dc10f662978351d630eb41236f3ce050504d08e8bd",
+      "matches": {
+        "weights": true,
+        "master": true,
+        "adam_m": true,
+        "adam_v": true,
+        "optimizer_step": true,
+        "scheduler": true,
+        "cpu_rng": true,
+        "cuda_rng": true,
+        "tp_rng": true
+      }
+    },
+    {
+      "rank": 6,
+      "tp": 0,
+      "sampled": [
+        290,
+        2011332096,
+        "604912cb6095e4ea23ab94738b099b141acb07cd92a4b7a05dc91a51f10264c5"
+      ],
+      "regenerated": [
+        290,
+        2011332096,
+        "604912cb6095e4ea23ab94738b099b141acb07cd92a4b7a05dc91a51f10264c5"
+      ],
+      "reconstructed_tensors_sha256": "3c7ae547d8597b647242e87f38092d8e44fbee322860ceeb6cd52961fe1de453",
+      "matches": {
+        "weights": true,
+        "master": true,
+        "adam_m": true,
+        "adam_v": true,
+        "optimizer_step": true,
+        "scheduler": true,
+        "cpu_rng": true,
+        "cuda_rng": true,
+        "tp_rng": true
+      }
+    },
+    {
+      "rank": 7,
+      "tp": 1,
+      "sampled": [
+        290,
+        2011332096,
+        "e82a211e6783ca3af5231d1b5dba23259effa3b196f3d0ea2af22f9e5ce6ed50"
+      ],
+      "regenerated": [
+        290,
+        2011332096,
+        "e82a211e6783ca3af5231d1b5dba23259effa3b196f3d0ea2af22f9e5ce6ed50"
+      ],
+      "reconstructed_tensors_sha256": "23f99590c791281fa65241dc10f662978351d630eb41236f3ce050504d08e8bd",
+      "matches": {
+        "weights": true,
+        "master": true,
+        "adam_m": true,
+        "adam_v": true,
+        "optimizer_step": true,
+        "scheduler": true,
+        "cpu_rng": true,
+        "cuda_rng": true,
+        "tp_rng": true
+      }
+    }
+  ],
+  "merge": {
+    "param_count": 4022468096,
+    "source_tensors": 580,
+    "roundtrip_tensors": 580,
+    "merged_tensors": 290,
+    "hash": "fa1b15aa96e61bf2e3c8ed19ce20a7f585fe28fe4b87ec4d5cdef21afc94da20"
+  },
+  "file_hash": "6c5d0bf8cab42663039f7d0e79d8c322d9ee8450b5baa117841e6aec4e0b0839"
+}
